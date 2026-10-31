@@ -2065,7 +2065,7 @@ LOGIN_PAGE = """<!DOCTYPE html>
     <input id="p" name="password" type="password" required autofocus />
     <div class="err" id="e" role="alert"></div>
     <button type="submit" id="b">进入看板</button>
-    <div class="hint">默认密码为 <code>root</code>，可用 <code>--password</code> 修改。公网部署请务必改掉默认密码。</div>
+    <div class="hint">访问密码由 <code>--password</code> 参数或环境变量 <code>MIMO_STATS_PASSWORD</code> 设置。</div>
   </form>
   <script>
     document.getElementById("f").addEventListener("submit", async (e) => {
@@ -2280,6 +2280,12 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if path == "/login":
+                if not AUTH_ENABLED:
+                    self.send_response(302)
+                    self.send_header("Location", "/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self._text(LOGIN_PAGE, "text/html; charset=utf-8")
                 return
 
@@ -2398,17 +2404,17 @@ def main() -> None:
     parser.add_argument(
         "--password",
         type=str,
-        default=os.environ.get("MIMO_STATS_PASSWORD", DEFAULT_PASSWORD),
-        help=f"访问密码（默认 {DEFAULT_PASSWORD}，可用环境变量 MIMO_STATS_PASSWORD）",
+        default=os.environ.get("MIMO_STATS_PASSWORD"),
+        help="访问密码（指定后启用登录；不指定则本机直连，无登录。可用环境变量 MIMO_STATS_PASSWORD）",
     )
-    parser.add_argument("--no-auth", action="store_true", help="关闭访问密码（仅建议本机使用）")
+    parser.add_argument("--no-auth", action="store_true", help="强制关闭登录（与 --password 同时给出时以此为准）")
     args = parser.parse_args()
 
     global MIMO_DB_PATH, AUTH_ENABLED, AUTH_PASSWORD
     if args.db:
         MIMO_DB_PATH = Path(args.db).expanduser().resolve()
 
-    AUTH_ENABLED = not args.no_auth
+    AUTH_ENABLED = bool(args.password) and not args.no_auth
     AUTH_PASSWORD = str(args.password or DEFAULT_PASSWORD)
 
     print("=" * 56)
@@ -2425,11 +2431,11 @@ def main() -> None:
     print(f"  前端   : {FRONTEND_ROOT / 'index.html'}")
     print(f"  地址   : http://{args.host}:{args.port}/")
     if AUTH_ENABLED:
-        print(f"  密码   : 已启用（{os.environ.get('MIMO_STATS_PASSWORD') and '环境变量' or '--password/默认'}）")
+        print(f"  登录   : 已启用（{os.environ.get('MIMO_STATS_PASSWORD') and '环境变量' or '--password'}）")
         if AUTH_PASSWORD == DEFAULT_PASSWORD and args.host in ("0.0.0.0", "::"):
             print("  警告   : 正在使用默认密码 root 且监听所有网卡，公网暴露前请务必改密码")
     else:
-        print("  密码   : 已关闭（--no-auth）")
+        print("  登录   : 已关闭（本机直连；如需登录加 --password 你的密码）")
     if args.host in ("0.0.0.0", "::"):
         try:
             import socket

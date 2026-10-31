@@ -1987,6 +1987,24 @@
 
     const settingsModal = $("#settings-modal");
     const settingsBackdrop = $("#settings-backdrop");
+    const syncSessionBar = async () => {
+      const title = $(".set-session-title");
+      const sub = $(".set-session-sub");
+      const actions = $(".set-session-actions");
+      try {
+        const res = await fetch("/api/auth", { cache: "no-store", credentials: "same-origin" });
+        const d = await res.json();
+        if (!d.enabled) {
+          if (title) title.textContent = "本机模式";
+          if (sub) sub.textContent = "未启用访问密码，打开即用";
+          if (actions) actions.hidden = true;
+        } else {
+          if (title) title.textContent = "已登录";
+          if (sub) sub.textContent = "当前浏览器会话有效";
+          if (actions) actions.hidden = false;
+        }
+      } catch (_) {}
+    };
     const openSettings = () => {
       if (!settingsModal || !settingsBackdrop) return;
       settingsModal.classList.add("open");
@@ -2001,6 +2019,7 @@
       const card = $("#password-card");
       if (card) card.hidden = true;
       syncSettingsControls();
+      syncSessionBar();
     };
     const closeSettings = () => {
       if (!settingsModal || !settingsBackdrop) return;
