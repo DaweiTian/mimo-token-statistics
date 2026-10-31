@@ -95,6 +95,16 @@
           <div class="kpi-value" id="kpi-cache">—</div>
           <div class="kpi-meta" id="kpi-cache-meta">—</div>
         </article>
+        <article class="kpi-card">
+          <div class="kpi-label">活跃天数</div>
+          <div class="kpi-value" id="kpi-active">—</div>
+          <div class="kpi-meta" id="kpi-active-meta">—</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-label">请求时长</div>
+          <div class="kpi-value" id="kpi-latency">—</div>
+          <div class="kpi-meta" id="kpi-latency-meta">—</div>
+        </article>
       </section>
 
       <!-- Daily heatmap + Hour heatmap side by side -->
@@ -212,6 +222,48 @@
             </div>
           </div>
           <div id="project-list" class="rank-list expandable"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Provider 用量</h2>
+              <p class="panel-sub" id="providers-sub">近 7 天</p>
+            </div>
+            <div class="chip" id="provider-count-chip">—</div>
+          </div>
+          <div id="provider-list" class="rank-list expandable"></div>
+        </article>
+      </section>
+
+      <!-- Token composition + weekday × hour activity -->
+      <section class="stats-grid">
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Token 构成</h2>
+              <p class="panel-sub" id="composition-sub">输入 / 输出 / 推理 / 缓存</p>
+            </div>
+          </div>
+          <div class="comp-bar" id="composition-bar" role="img" aria-label="Token 构成堆叠条"></div>
+          <div class="comp-legend" id="composition-legend"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">活跃模式</h2>
+              <p class="panel-sub" id="wdhour-sub">周几 × 小时</p>
+            </div>
+            <div class="heat-legend" aria-hidden="true">
+              <span class="heat-legend-label">少</span>
+              <i class="hl l0"></i><i class="hl l1"></i><i class="hl l2"></i><i class="hl l3"></i><i class="hl l4"></i>
+              <span class="heat-legend-label">多</span>
+            </div>
+          </div>
+          <div class="wd-hour-wrap">
+            <div class="wd-hour" id="wd-hour-grid" role="img" aria-label="周几 × 小时用量热力图"></div>
+          </div>
         </article>
       </section>
 

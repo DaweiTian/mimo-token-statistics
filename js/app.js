@@ -81,9 +81,11 @@
     hourlySig: "",
     openModel: sessionStorage.getItem("mimo-ts-open-model") || null,
     openProject: sessionStorage.getItem("mimo-ts-open-project") || null,
+    openProvider: sessionStorage.getItem("mimo-ts-open-provider") || null,
     // 当前列表展示所用的数据源（区间 or 选中日期）
     rankModels: null,
     rankProjects: null,
+    rankProviders: null,
   };
 
   function persistOpenRanks() {
@@ -91,6 +93,8 @@
     else sessionStorage.removeItem("mimo-ts-open-model");
     if (state.openProject) sessionStorage.setItem("mimo-ts-open-project", state.openProject);
     else sessionStorage.removeItem("mimo-ts-open-project");
+    if (state.openProvider) sessionStorage.setItem("mimo-ts-open-provider", state.openProvider);
+    else sessionStorage.removeItem("mimo-ts-open-provider");
   }
 
   function setOpenModel(name) {
@@ -103,12 +107,21 @@
     persistOpenRanks();
   }
 
+  function setOpenProvider(name) {
+    state.openProvider = name;
+    persistOpenRanks();
+  }
+
   function currentRankModels() {
     return state.rankModels || state.data?.by_model || [];
   }
 
   function currentRankProjects() {
     return state.rankProjects || state.data?.by_project || [];
+  }
+
+  function currentRankProviders() {
+    return state.rankProviders || state.data?.by_provider || [];
   }
 
   // softer palette, closer to rank bars / not neon
@@ -346,6 +359,8 @@
   function renderAll(data) {
     renderKPI(data);
     renderDailyChart(data);
+    renderComposition(data);
+    renderWeekdayHour(data);
     // 已选中日历时，时段活跃 / 排行由选中日期驱动，避免自动刷新时闪回区间汇总
     if (!state.selectedDayDates.length) {
       animateHourly(() => renderHourly(data));
@@ -353,14 +368,17 @@
       if (hsub0) hsub0.textContent = `${data.range_label || ""} · 按小时`;
       renderModels(data.by_model || []);
       renderProjects(data.by_project || []);
+      renderProviders(data.by_provider || []);
       populateModelFilter(data);
       state.sessions = data.by_session || [];
       renderSessions();
       const msub0 = $("#models-sub");
       const psub0 = $("#projects-sub");
+      const prsub0 = $("#providers-sub");
       const ssub0 = $("#sessions-sub");
       if (msub0) msub0.textContent = data.range_label || "";
       if (psub0) psub0.textContent = data.range_label || "";
+      if (prsub0) prsub0.textContent = data.range_label || "";
       if (ssub0) ssub0.textContent = data.range_label || "";
     }
     renderInsights(data);
@@ -378,8 +396,19 @@
     }
   }
 
+  function trendBadge(pct, label) {
+    if (pct == null) return "";
+    const up = pct > 0;
+    const flat = Math.abs(pct) < 0.05;
+    const arrow = flat ? "→" : up ? "↑" : "↓";
+    const cls = flat ? "trend-flat" : up ? "trend-up" : "trend-down";
+    return `<span class="trend ${cls}" title="${escapeHtml(label || "")}">${arrow} ${Math.abs(pct)}%</span>`;
+  }
+
   function renderKPI(data) {
     const t = data.totals || {};
+    const act = data.activity || {};
+    const trend = data.trend || null;
     const set = (id, text) => {
       const el = $(id);
       if (el) el.textContent = text;
@@ -387,11 +416,33 @@
     set("#kpi-today", formatTok(t.today));
     set("#kpi-today-meta", `${exact(t.today)} tokens`);
     set("#kpi-total", t.fmt || formatTok(t.tokens));
-    set("#kpi-total-meta", `${exact(t.tokens)} tokens · 日均 ${t.avg_daily_fmt}`);
+    const totalMeta = $("#kpi-total-meta");
+    if (totalMeta) {
+      totalMeta.innerHTML = `${exact(t.tokens)} tokens · 日均 ${t.avg_daily_fmt}${
+        trend ? " " + trendBadge(trend.tokens_delta_pct, trend.label) : ""
+      }`;
+    }
     set("#kpi-turns", exact(t.turns));
-    set("#kpi-turns-meta", `${t.sessions || 0} 会话 · 次均 ${t.avg_per_turn_fmt}`);
+    const turnsMeta = $("#kpi-turns-meta");
+    if (turnsMeta) {
+      turnsMeta.innerHTML = `${t.sessions || 0} 会话 · 次均 ${t.avg_per_turn_fmt}${
+        trend ? " " + trendBadge(trend.turns_delta_pct, trend.label) : ""
+      }`;
+    }
     set("#kpi-cache", (t.cache_hit ?? 0) + "%");
     set("#kpi-cache-meta", `入 ${formatTok(t.input)} · 出 ${formatTok(t.output)} · 缓存 ${formatTok(t.cache)}`);
+    set("#kpi-active", `${act.active_days ?? 0} 天`);
+    set(
+      "#kpi-active-meta",
+      `区间 ${act.total_days ?? 0} 天 · 最长连续 ${act.max_streak ?? 0} 天${act.current_streak ? ` · 当前 ${act.current_streak} 天` : ""}`
+    );
+    set("#kpi-latency", t.duration_p50_fmt || "—");
+    set(
+      "#kpi-latency-meta",
+      t.duration_samples
+        ? `p50 · p90 ${t.duration_p90_fmt} · 最长 ${t.duration_max_fmt}`
+        : "暂无完成耗时"
+    );
   }
 
   // ── daily calendar heatmap ────────────────────────────────
@@ -628,14 +679,17 @@
     if (!data) return;
     renderModels(data.by_model || []);
     renderProjects(data.by_project || []);
+    renderProviders(data.by_provider || []);
     populateModelFilter(data);
     state.sessions = data.by_session || [];
     renderSessions();
     const msub = $("#models-sub");
     const psub = $("#projects-sub");
+    const prsub = $("#providers-sub");
     const ssub = $("#sessions-sub");
     if (msub) msub.textContent = data.range_label || "";
     if (psub) psub.textContent = data.range_label || "";
+    if (prsub) prsub.textContent = data.range_label || "";
     if (ssub) ssub.textContent = data.range_label || "";
   }
 
@@ -643,14 +697,17 @@
     const label = selectionLabel(state.selectedDayDates);
     renderModels(d.by_model || []);
     renderProjects(d.by_project || []);
+    renderProviders(d.by_provider || []);
     populateModelFilter({ by_model: d.by_model || [], by_project: d.by_project || [] });
     state.sessions = d.by_session || [];
     renderSessions();
     const msub = $("#models-sub");
     const psub = $("#projects-sub");
+    const prsub = $("#providers-sub");
     const ssub = $("#sessions-sub");
     if (msub) msub.textContent = label;
     if (psub) psub.textContent = label;
+    if (prsub) prsub.textContent = label;
     if (ssub) ssub.textContent = label;
   }
 
@@ -1186,6 +1243,7 @@
           <div class="mini-row"><span class="n">入/出/缓存</span><span class="v">${formatTok(m.input)} / ${formatTok(m.output)} / ${formatTok(m.cache)}</span></div>
           <div class="mini-row"><span class="n">会话</span><span class="v">${m.sessions || 0}</span></div>
           <div class="mini-row"><span class="n">命中率</span><span class="v">${m.cache_hit}%</span></div>
+          <div class="mini-row"><span class="n">平均响应</span><span class="v">${m.avg_duration_fmt || "—"}</span></div>
         </div>
         <div class="rank-detail-title">主要会话</div>
         <div class="rank-detail-list">
@@ -1272,30 +1330,183 @@
       </div>`;
   }
 
+  function renderProviders(providers) {
+    const el = $("#provider-list");
+    if (!el) return;
+    state.rankProviders = providers;
+    const chip = $("#provider-count-chip");
+    if (chip) chip.textContent = providers.length ? `${providers.length} 个` : "—";
+    if (!providers.length) {
+      el.innerHTML = `<div style="color:var(--text-3);font-size:12px;padding:16px 0">暂无数据</div>`;
+      return;
+    }
+    el.innerHTML = providers
+      .map((p, i) => {
+        const open = state.openProvider === p.provider;
+        return rankRow({
+          name: p.provider,
+          meta: `${p.fmt} · ${formatShare(p.share)} · 命中 ${p.cache_hit}%`,
+          pct: p.share,
+          sub: `${p.models_count} 模型 · ${p.sessions} 会话 · ${p.turns} 轮 · p50 ${p.p50_duration_fmt}`,
+          fillClass: `model-${i % 4}`,
+          id: p.provider,
+          kind: "provider",
+          open,
+          detail: open ? renderProviderDetail(p) : "",
+        });
+      })
+      .join("");
+
+    bindRankEvents(el, "provider", providers);
+  }
+
+  function renderProviderDetail(p) {
+    const models = p.models || [];
+    const sessions = p.top_sessions || [];
+    return `
+      <div class="rank-detail">
+        <div class="rank-detail-head">
+          <span class="rank-detail-title">指标</span>
+          <button type="button" class="rank-detail-close" data-collapse="1" aria-label="收起">×</button>
+        </div>
+        <div class="rank-detail-grid">
+          <div class="mini-row"><span class="n">请求 / 次均</span><span class="v">${exact(p.turns || 0)} 次/${p.avg_fmt || "0"}</span></div>
+          <div class="mini-row"><span class="n">入/出/缓存</span><span class="v">${formatTok(p.input)} / ${formatTok(p.output)} / ${formatTok(p.cache)}</span></div>
+          <div class="mini-row"><span class="n">命中率</span><span class="v">${p.cache_hit}%</span></div>
+          <div class="mini-row"><span class="n">响应 p50 / 均值</span><span class="v">${p.p50_duration_fmt || "—"} / ${p.avg_duration_fmt || "—"}</span></div>
+          <div class="mini-row"><span class="n">会话</span><span class="v">${p.sessions || 0}</span></div>
+          <div class="mini-row"><span class="n">最近</span><span class="v">${escapeHtml(p.last_label || "—")}</span></div>
+        </div>
+        <div class="rank-detail-title">模型分布</div>
+        <div class="rank-detail-grid">
+        ${
+          models.length
+            ? models
+                .slice(0, 8)
+                .map(
+                  (m) =>
+                    `<div class="mini-row"><span class="n" title="${escapeHtml(m.model)}">${escapeHtml(m.model)}</span><span class="v">${m.fmt} · ${m.share}%</span></div>`
+                )
+                .join("")
+            : `<div class="mini-row"><span class="n">无</span></div>`
+        }
+        </div>
+        <div class="rank-detail-title">主要会话</div>
+        <div class="rank-detail-list">
+        ${
+          sessions.length
+            ? sessions
+                .map(
+                  (s) =>
+                    `<div class="mini-row" data-session="${escapeHtml(s.id)}" style="cursor:pointer"><span class="n" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span><span class="v">${s.fmt}</span></div>`
+                )
+                .join("")
+            : `<div class="mini-row"><span class="n">无</span></div>`
+        }
+        </div>
+      </div>`;
+  }
+
+  // ── token composition ─────────────────────────────────────
+  const COMP_SEGMENTS = [
+    { key: "input", label: "输入", color: "var(--blue)" },
+    { key: "output", label: "输出", color: "var(--violet)" },
+    { key: "reasoning", label: "推理", color: "var(--accent)" },
+    { key: "cache_read", label: "缓存读", color: "var(--cyan)" },
+    { key: "cache_write", label: "缓存写", color: "var(--ok, #4f9e6e)" },
+  ];
+
+  function renderComposition(data) {
+    const bar = $("#composition-bar");
+    const legend = $("#composition-legend");
+    if (!bar || !legend) return;
+    const c = data.composition || {};
+    const total = c.total || 1;
+    const parts = COMP_SEGMENTS.map((s) => ({
+      ...s,
+      value: c[s.key] || 0,
+      pct: c[`${s.key}_pct`] ?? (c[s.key] ? Math.round((c[s.key] / total) * 1000) / 10 : 0),
+      fmt: c[`${s.key}_fmt`] || formatTok(c[s.key] || 0),
+    }));
+    bar.innerHTML = parts
+      .filter((p) => p.value > 0)
+      .map(
+        (p) =>
+          `<i class="comp-seg" style="width:${Math.max(p.pct > 0 ? 1.2 : 0, p.pct)}%;background:${p.color}" title="${escapeHtml(p.label)} ${p.fmt} · ${p.pct}%"></i>`
+      )
+      .join("");
+    legend.innerHTML = parts
+      .map(
+        (p) => `
+      <div class="comp-item" title="${escapeHtml(p.label)} ${p.fmt}">
+        <i class="comp-dot" style="background:${p.color}"></i>
+        <span class="comp-label">${escapeHtml(p.label)}</span>
+        <span class="comp-val">${p.fmt}</span>
+        <span class="comp-pct">${p.pct}%</span>
+      </div>`
+      )
+      .join("");
+    const sub = $("#composition-sub");
+    if (sub) sub.textContent = data.range_label ? `${data.range_label} · 输入 / 输出 / 推理 / 缓存` : "输入 / 输出 / 推理 / 缓存";
+  }
+
+  // ── weekday × hour heatmap ────────────────────────────────
+  function renderWeekdayHour(data) {
+    const el = $("#wd-hour-grid");
+    if (!el) return;
+    const wh = data.weekday_hour;
+    if (!wh || !wh.tokens) {
+      el.innerHTML = `<div style="color:var(--text-3);font-size:12px;padding:12px 0">暂无数据</div>`;
+      return;
+    }
+    const labels = wh.labels || ["一", "二", "三", "四", "五", "六", "日"];
+    const maxV = wh.max || 1;
+    let html = `<span></span>`;
+    for (let h = 0; h < 24; h++) {
+      html += `<span class="wd-hour-hour">${h % 3 === 0 ? h : ""}</span>`;
+    }
+    for (let w = 0; w < 7; w++) {
+      html += `<span class="wd-hour-label">${labels[w]}</span>`;
+      for (let h = 0; h < 24; h++) {
+        const v = (wh.tokens[w] && wh.tokens[w][h]) || 0;
+        const turns = (wh.turns[w] && wh.turns[w][h]) || 0;
+        const pct = maxV ? Math.round((v / maxV) * 100) : 0;
+        const lvl = heatLevel(pct);
+        const tip = `周${labels[w]} ${h}:00–${h + 1}:00 · ${exact(v)} tokens · ${turns} 轮`;
+        html += `<button type="button" class="wh-cell${v > 0 ? ` hm-l${lvl}` : ""}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}"></button>`;
+      }
+    }
+    el.innerHTML = html;
+    const sub = $("#wdhour-sub");
+    if (sub) sub.textContent = data.range_label ? `${data.range_label} · 周几 × 小时` : "周几 × 小时";
+  }
+
   function bindRankEvents(el, kind, items) {
+    const rerender = () => {
+      if (kind === "model") renderModels(currentRankModels());
+      else if (kind === "provider") renderProviders(currentRankProviders());
+      else renderProjects(currentRankProjects());
+    };
+    const closeOpen = () => {
+      if (kind === "model") setOpenModel(null);
+      else if (kind === "provider") setOpenProvider(null);
+      else setOpenProject(null);
+      rerender();
+    };
     el.querySelectorAll(".rank-row").forEach((row) => {
       const name = row.dataset.name;
 
       const toggle = () => {
         hideHoverCard();
-        if (kind === "model") {
-          setOpenModel(state.openModel === name ? null : name);
-          renderModels(currentRankModels());
-        } else {
-          setOpenProject(state.openProject === name ? null : name);
-          renderProjects(currentRankProjects());
-        }
+        if (kind === "model") setOpenModel(state.openModel === name ? null : name);
+        else if (kind === "provider") setOpenProvider(state.openProvider === name ? null : name);
+        else setOpenProject(state.openProject === name ? null : name);
+        rerender();
       };
       row.addEventListener("click", (e) => {
         if (e.target.closest("[data-collapse]")) {
           hideHoverCard();
-          if (kind === "model") {
-            setOpenModel(null);
-            renderModels(currentRankModels());
-          } else {
-            setOpenProject(null);
-            renderProjects(currentRankProjects());
-          }
+          closeOpen();
           return;
         }
         if (e.target.closest("[data-session]")) {
@@ -1499,8 +1710,18 @@
       }
       if (models) {
         const ms = d.models || [];
+        const pvs = d.providers || [];
+        const provHtml = pvs.length
+          ? `<div class="drawer-prov-row">${pvs
+              .map(
+                (p) =>
+                  `<span class="prov-chip" title="${escapeHtml(p.model)} ${p.fmt} · ${p.share}%">${escapeHtml(p.model)} · ${p.share}%</span>`
+              )
+              .join("")}</div>`
+          : "";
         models.innerHTML =
-          ms
+          provHtml +
+          (ms
             .map((m, i) => {
               const color = MODEL_COLORS[i % MODEL_COLORS.length];
               return `
@@ -1512,7 +1733,7 @@
                 <div class="drawer-model-bar"><i style="width:${Math.min(100, Math.max(m.share > 0 ? 2 : 0, m.share || 0))}%;background:${color}"></i></div>
               </div>`;
             })
-            .join("") || `<div style="color:var(--text-3);font-size:12px">无</div>`;
+            .join("") || `<div style="color:var(--text-3);font-size:12px">无</div>`);
         bindDayDetailHover(models);
       }
       if (turns) {
@@ -1541,7 +1762,9 @@
               const hit = cr + cw + (t.input || 0) > 0 ? Math.round((cr / (cr + cw + (t.input || 0))) * 100) : 0;
               return `
           <div class="turn-item">
-            <div class="t-model">${escapeHtml(t.model)}</div>
+            <div class="t-model">${escapeHtml(t.model)}${
+              t.duration_fmt && t.duration_fmt !== "—" ? ` <span class="t-dur">${escapeHtml(t.duration_fmt)}</span>` : ""
+            }</div>
             <div class="t-tok">${formatTok(t.total)} · 命中 ${hit}%</div>
             <div class="t-bar" title="入/出/缓存 ${formatTok(t.input)} / ${formatTok(t.output)} / ${formatTok(cache)}">
               <i style="width:${pIn}%;background:var(--blue)"></i>
@@ -1583,6 +1806,11 @@
         val: ins.peak_day ? ins.peak_day.fmt : "—",
         hint: ins.peak_day ? ins.peak_day.date : "该区间无消耗",
       },
+      {
+        lbl: "峰值时段",
+        val: ins.peak_hour ? `${ins.peak_hour.hour}:00–${ins.peak_hour.hour + 1}:00` : "—",
+        hint: ins.peak_hour ? ins.peak_hour.fmt : "该区间无消耗",
+      },
       { lbl: "日均消耗", val: t.avg_daily_fmt || "—", hint: `${data.chart_days} 天平均` },
       {
         lbl: "最耗模型",
@@ -1593,6 +1821,11 @@
         lbl: "最耗项目",
         val: ins.busiest_project?.name || "—",
         hint: ins.busiest_project ? `${ins.busiest_project.fmt} · ${ins.busiest_project.sessions} 会话` : "—",
+      },
+      {
+        lbl: "工具调用占比",
+        val: t.turns ? `${t.tool_call_pct ?? 0}%` : "—",
+        hint: t.turns ? `${exact(t.tool_call_turns || 0)} / ${exact(t.turns)} 次请求带工具调用` : "—",
       },
     ];
     el.innerHTML = cards

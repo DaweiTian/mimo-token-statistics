@@ -170,6 +170,29 @@ def cache_hit_rate(cr: int, cw: int, inp: int) -> int:
     return round((cr / denom) * 100) if denom > 0 else 0
 
 
+def percentile(sorted_vals: List[int], p: float) -> int:
+    """sorted_vals 升序；p 取 0-100。空列表返回 0。"""
+    if not sorted_vals:
+        return 0
+    k = (len(sorted_vals) - 1) * p / 100.0
+    lo = int(k)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    return int(round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo)))
+
+
+def format_duration_ms(ms: int) -> str:
+    if ms <= 0:
+        return "—"
+    s = ms / 1000.0
+    if s < 60:
+        return f"{s:.1f}s"
+    m = int(s // 60)
+    rest = s - m * 60
+    if m < 60:
+        return f"{m}m{rest:04.1f}s"
+    return f"{m // 60}h{m % 60:02d}m"
+
+
 def open_db() -> sqlite3.Connection:
     global MIMO_DB_PATH
     if not MIMO_DB_PATH.is_file():
@@ -211,6 +234,18 @@ def parse_tokens(raw: Optional[str]) -> Optional[Dict[str, int]]:
     if total <= 0 and inp == 0 and outp == 0 and cr == 0 and cw == 0 and reasoning == 0:
         return None
 
+    model_field = d.get("model")
+    model_obj = model_field if isinstance(model_field, dict) else {}
+    mid = d.get("modelID") or model_obj.get("id") or model_obj.get("modelID")
+    if not mid and isinstance(model_field, str):
+        mid = model_field
+    provider = d.get("providerID") or model_obj.get("providerID") or "unknown"
+
+    tm = d.get("time") or {}
+    created = int(tm.get("created") or 0)
+    completed = int(tm.get("completed") or 0)
+    duration = completed - created if created and completed and completed > created else 0
+
     return {
         "input": inp,
         "output": outp,
@@ -218,8 +253,11 @@ def parse_tokens(raw: Optional[str]) -> Optional[Dict[str, int]]:
         "cache_read": cr,
         "cache_write": cw,
         "total": total,
-        "model": d.get("modelID") or d.get("model") or "unknown",
-        "msg_time": int((d.get("time") or {}).get("created") or 0),
+        "model": mid or "unknown",
+        "provider": provider,
+        "finish": d.get("finish") or "",
+        "duration": duration,
+        "msg_time": created,
     }
 
 
@@ -529,8 +567,24 @@ def aggregate(range_key: str) -> Dict[str, Any]:
             "cache_write": 0,
         }
     )
+    provider_agg: Dict[str, Dict[str, Any]] = defaultdict(
+        lambda: {
+            "tokens": 0,
+            "turns": 0,
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cache_read": 0,
+            "cache_write": 0,
+            "durations": [],
+            "model_stats": defaultdict(new_mstat),
+            "sessions": set(),
+            "last": 0,
+        }
+    )
     sess_agg: Dict[str, Dict[str, Any]] = {}
     proj_agg: Dict[str, Dict[str, Any]] = {}
+    model_durations: Dict[str, List[int]] = defaultdict(list)
     hour_tokens = [0] * 24
     hour_turns = [0] * 24
     hour_models: List[Dict[str, Dict[str, int]]] = [defaultdict(new_mstat) for _ in range(24)]
@@ -544,6 +598,8 @@ def aggregate(range_key: str) -> Dict[str, Any]:
     total_today = 0
     total_turns = 0
     sum_in = sum_out = sum_reason = sum_cr = sum_cw = 0
+    all_durations: List[int] = []
+    tool_call_turns = 0
 
     # heatmap: always fill from wider window
     for it in items_all:
@@ -604,8 +660,29 @@ def aggregate(range_key: str) -> Dict[str, Any]:
         if it["time"] > m.get("last", 0):
             m["last"] = it["time"]
 
+        if it.get("duration", 0) > 0:
+            all_durations.append(it["duration"])
+            model_durations[mid].append(it["duration"])
+        if it.get("finish") == "tool-calls":
+            tool_call_turns += 1
+
+        pid = it.get("provider") or "unknown"
+        pv = provider_agg[pid]
+        pv["tokens"] += t
+        pv["turns"] += 1
+        pv["input"] += it["input"]
+        pv["output"] += it["output"]
+        pv["reasoning"] += it["reasoning"]
+        pv["cache_read"] += it["cache_read"]
+        pv["cache_write"] += it["cache_write"]
+        if it.get("duration", 0) > 0:
+            pv["durations"].append(it["duration"])
+        pv["last"] = max(pv["last"], it["time"])
+        bump_mstat(pv["model_stats"][mid], it, t)
+
         sid = it["session_id"]
         if sid:
+            pv["sessions"].add(sid)
             s = sess_agg.setdefault(
                 sid,
                 {
@@ -708,6 +785,8 @@ def aggregate(range_key: str) -> Dict[str, Any]:
                     }
                 )
         top_sess.sort(key=lambda x: -x["tokens"])
+        durs = sorted(model_durations.get(mid) or [])
+        avg_dur = int(round(sum(durs) / len(durs))) if durs else 0
         by_model.append(
             {
                 "model": mid,
@@ -725,6 +804,58 @@ def aggregate(range_key: str) -> Dict[str, Any]:
                 "sessions": len(top_sess),
                 "last": m.get("last", 0),
                 "last_label": datetime.fromtimestamp(m.get("last", 0) / 1000).strftime("%m-%d %H:%M") if m.get("last") else "",
+                "avg_duration_ms": avg_dur,
+                "avg_duration_fmt": format_duration_ms(avg_dur),
+                "top_sessions": top_sess[:8],
+            }
+        )
+
+    by_provider = []
+    for pid, pv in sorted(provider_agg.items(), key=lambda x: -x[1]["tokens"]):
+        models = [
+            pack_mstat(mid, st, pv["tokens"])
+            for mid, st in sorted(pv["model_stats"].items(), key=lambda x: -x[1]["tokens"])
+        ]
+        top_sess = []
+        for sid, s in sess_agg.items():
+            if sid in pv["sessions"]:
+                top_sess.append(
+                    {
+                        "id": sid,
+                        "title": (s["title"] or sid)[:60],
+                        "tokens": s["tokens"],
+                        "fmt": format_token_lx(s["tokens"]),
+                        "turns": s["turns"],
+                        "project_name": s["project_name"],
+                    }
+                )
+        top_sess.sort(key=lambda x: -x["tokens"])
+        durs = sorted(pv["durations"])
+        avg_dur = int(round(sum(durs) / len(durs))) if durs else 0
+        turns = pv["turns"] or 0
+        by_provider.append(
+            {
+                "provider": pid,
+                "tokens": pv["tokens"],
+                "fmt": format_token_lx(pv["tokens"]),
+                "share": round(pv["tokens"] / total * 100, 1) if total else 0,
+                "turns": turns,
+                "avg": round(pv["tokens"] / turns) if turns else 0,
+                "avg_fmt": format_token_lx(pv["tokens"] / turns) if turns else "0",
+                "input": pv["input"],
+                "output": pv["output"],
+                "reasoning": pv["reasoning"],
+                "cache": pv["cache_read"] + pv["cache_write"],
+                "cache_hit": cache_hit_rate(pv["cache_read"], pv["cache_write"], pv["input"]),
+                "sessions": len(pv["sessions"]),
+                "models_count": len(models),
+                "last": pv["last"],
+                "last_label": datetime.fromtimestamp(pv["last"] / 1000).strftime("%m-%d %H:%M") if pv["last"] else "",
+                "avg_duration_ms": avg_dur,
+                "avg_duration_fmt": format_duration_ms(avg_dur),
+                "p50_duration_ms": percentile(durs, 50),
+                "p50_duration_fmt": format_duration_ms(percentile(durs, 50)),
+                "models": models,
                 "top_sessions": top_sess[:8],
             }
         )
@@ -904,6 +1035,66 @@ def aggregate(range_key: str) -> Dict[str, Any]:
                 week.append(None)
             heatmap_weeks.append(week)
 
+    # ── 活跃统计：有消耗的天数与连续天数 ──
+    active_flags = [(d["date"], d["tokens"] > 0) for d in days_list]
+    active_days = sum(1 for _, act in active_flags if act)
+    max_streak = cur_streak = 0
+    for _, act in active_flags:
+        if act:
+            cur_streak += 1
+            max_streak = max(max_streak, cur_streak)
+        else:
+            cur_streak = 0
+    # 当前连续：从最后一天（含今天）往前数
+    trailing = 0
+    for _, act in reversed(active_flags):
+        if act:
+            trailing += 1
+        else:
+            break
+
+    # ── 请求时长分位数 ──
+    durs_sorted = sorted(all_durations)
+    dur_p50 = percentile(durs_sorted, 50)
+    dur_p90 = percentile(durs_sorted, 90)
+    dur_max = durs_sorted[-1] if durs_sorted else 0
+    dur_avg = int(round(sum(durs_sorted) / len(durs_sorted))) if durs_sorted else 0
+
+    # ── 环比：与上一个等长周期对比（today 与昨天同一时刻对比；all 不比） ──
+    trend: Optional[Dict[str, Any]] = None
+    rk = (range_key or "7").lower()
+    if rk not in ("all", "0", "*"):
+        if rk in ("today", "1"):
+            local_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            prev_start = int((local_today - timedelta(days=1)).timestamp() * 1000)
+            # 昨天同一时刻（今天 0 点到现在对应的昨日窗口）
+            prev_end = int((now - timedelta(days=1)).timestamp() * 1000)
+            window_label = "较昨日同时"
+        else:
+            n = days or 7
+            prev_end = range_since
+            prev_start = prev_end - n * 86400 * 1000
+            window_label = f"较前 {n} 天"
+        prev_tokens = prev_turns = 0
+        for it in items_all:
+            if prev_start <= it["time"] < prev_end:
+                prev_tokens += it["total"]
+                prev_turns += 1
+
+        def _pct_delta(cur_v: int, prev_v: int) -> Optional[float]:
+            if prev_v <= 0:
+                return None
+            return round((cur_v - prev_v) / prev_v * 100, 1)
+
+        trend = {
+            "label": window_label,
+            "prev_tokens": prev_tokens,
+            "prev_tokens_fmt": format_token_lx(prev_tokens),
+            "prev_turns": prev_turns,
+            "tokens_delta_pct": _pct_delta(total, prev_tokens),
+            "turns_delta_pct": _pct_delta(total_turns, prev_turns),
+        }
+
     result = {
         "ok": True,
         "range": range_key or "7",
@@ -933,7 +1124,26 @@ def aggregate(range_key: str) -> Dict[str, Any]:
             "sessions": len(sess_agg),
             "projects": len(proj_agg),
             "models": len(model_agg),
+            "providers": len(provider_agg),
+            "tool_call_turns": tool_call_turns,
+            "tool_call_pct": round(tool_call_turns / total_turns * 100, 1) if total_turns else 0,
+            "duration_p50_ms": dur_p50,
+            "duration_p50_fmt": format_duration_ms(dur_p50),
+            "duration_p90_ms": dur_p90,
+            "duration_p90_fmt": format_duration_ms(dur_p90),
+            "duration_max_ms": dur_max,
+            "duration_max_fmt": format_duration_ms(dur_max),
+            "duration_avg_ms": dur_avg,
+            "duration_avg_fmt": format_duration_ms(dur_avg),
+            "duration_samples": len(durs_sorted),
         },
+        "activity": {
+            "active_days": active_days,
+            "total_days": len(days_list),
+            "max_streak": max_streak,
+            "current_streak": trailing,
+        },
+        "trend": trend,
         "insights": {
             "peak_day": {
                 "date": peak_day["date"],
@@ -951,6 +1161,7 @@ def aggregate(range_key: str) -> Dict[str, Any]:
             if peak_hour and peak_hour["tokens"] > 0
             else None,
             "busiest_model": by_model[0] if by_model else None,
+            "busiest_provider": by_provider[0] if by_provider else None,
             "busiest_project": by_project[0] if by_project else None,
             "busiest_session": by_session[0] if by_session else None,
         },
@@ -975,18 +1186,28 @@ def aggregate(range_key: str) -> Dict[str, Any]:
             ],
         },
         "by_model": by_model,
+        "by_provider": by_provider,
         "by_project": by_project,
         "by_session": by_session,
         "composition": {
             "input": sum_in,
             "output": sum_out,
             "reasoning": sum_reason,
+            "cache_read": sum_cr,
+            "cache_write": sum_cw,
             "cache": sum_cr + sum_cw,
             "total": total or 1,
             "input_pct": round(sum_in / total * 100, 1) if total else 0,
             "output_pct": round(sum_out / total * 100, 1) if total else 0,
             "reasoning_pct": round(sum_reason / total * 100, 1) if total else 0,
             "cache_pct": round((sum_cr + sum_cw) / total * 100, 1) if total else 0,
+            "cache_read_pct": round(sum_cr / total * 100, 1) if total else 0,
+            "cache_write_pct": round(sum_cw / total * 100, 1) if total else 0,
+            "input_fmt": format_token_lx(sum_in),
+            "output_fmt": format_token_lx(sum_out),
+            "reasoning_fmt": format_token_lx(sum_reason),
+            "cache_read_fmt": format_token_lx(sum_cr),
+            "cache_write_fmt": format_token_lx(sum_cw),
         },
     }
     cache_set(cache_key, result)
@@ -1028,6 +1249,9 @@ def session_detail(session_id: str) -> Dict[str, Any]:
     models: Dict[str, Dict[str, int]] = defaultdict(lambda: {
         "tokens": 0, "turns": 0, "input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0,
     })
+    providers: Dict[str, Dict[str, int]] = defaultdict(lambda: {
+        "tokens": 0, "turns": 0, "input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0,
+    })
 
     for raw, tcreated in rows:
         parsed = parse_tokens(raw["data"] if isinstance(raw, sqlite3.Row) else raw)
@@ -1049,11 +1273,22 @@ def session_detail(session_id: str) -> Dict[str, Any]:
         st["reasoning"] += parsed["reasoning"]
         st["cache_read"] += parsed["cache_read"]
         st["cache_write"] += parsed["cache_write"]
+        pv = providers[parsed.get("provider") or "unknown"]
+        pv["tokens"] += parsed["total"]
+        pv["turns"] += 1
+        pv["input"] += parsed["input"]
+        pv["output"] += parsed["output"]
+        pv["reasoning"] += parsed["reasoning"]
+        pv["cache_read"] += parsed["cache_read"]
+        pv["cache_write"] += parsed["cache_write"]
         turns.append(
             {
                 "time": tc,
                 "time_label": datetime.fromtimestamp(tc / 1000).strftime("%m-%d %H:%M:%S") if tc else "",
                 "model": parsed["model"],
+                "provider": parsed.get("provider") or "unknown",
+                "duration": parsed.get("duration", 0),
+                "duration_fmt": format_duration_ms(parsed.get("duration", 0)),
                 **{k: parsed[k] for k in ("input", "output", "reasoning", "cache_read", "cache_write", "total")},
             }
         )
@@ -1074,6 +1309,10 @@ def session_detail(session_id: str) -> Dict[str, Any]:
         "models": [
             pack_mstat(mid, st, totals["tokens"])
             for mid, st in sorted(models.items(), key=lambda x: -x[1]["tokens"])
+        ],
+        "providers": [
+            pack_mstat(pid, st, totals["tokens"])
+            for pid, st in sorted(providers.items(), key=lambda x: -x[1]["tokens"])
         ],
         "turns": turns[-200:],
     }
@@ -1214,12 +1453,21 @@ def aggregate_dates_ranks(dates: List[str]) -> Dict[str, Any]:
     """按选中日期聚合模型 / 项目 / 会话排行（热力图多选联动）。"""
     day_set = set(dates)
     if not day_set:
-        return {"by_model": [], "by_project": [], "by_session": []}
+        return {"by_model": [], "by_provider": [], "by_project": [], "by_session": []}
 
     items = [it for it in load_full_items() if day_key(it["time"]) in day_set]
 
     model_agg: Dict[str, Dict[str, int]] = defaultdict(new_mstat)
     model_last: Dict[str, int] = {}
+    provider_agg: Dict[str, Dict[str, Any]] = defaultdict(
+        lambda: {
+            **new_mstat(),
+            "last": 0,
+            "durations": [],
+            "model_stats": defaultdict(new_mstat),
+            "sessions": set(),
+        }
+    )
     sess_agg: Dict[str, Dict[str, Any]] = {}
     proj_agg: Dict[str, Dict[str, Any]] = {}
     total = 0
@@ -1231,8 +1479,17 @@ def aggregate_dates_ranks(dates: List[str]) -> Dict[str, Any]:
         bump_mstat(model_agg[mid], it, t)
         model_last[mid] = max(model_last.get(mid, 0), it["time"])
 
+        pid = it.get("provider") or "unknown"
+        pv = provider_agg[pid]
+        bump_mstat(pv, it, t)
+        pv["last"] = max(pv["last"], it["time"])
+        if it.get("duration", 0) > 0:
+            pv["durations"].append(it["duration"])
+        bump_mstat(pv["model_stats"][mid], it, t)
+
         sid = it["session_id"]
         if sid:
+            pv["sessions"].add(sid)
             s = sess_agg.setdefault(
                 sid,
                 {
@@ -1389,7 +1646,57 @@ def aggregate_dates_ranks(dates: List[str]) -> Dict[str, Any]:
     for p in by_project:
         p["pct"] = round(p["tokens"] / max_proj * 100) if max_proj else 0
 
-    return {"by_model": by_model, "by_project": by_project, "by_session": by_session}
+    by_provider = []
+    for pid, pv in sorted(provider_agg.items(), key=lambda x: -x[1]["tokens"]):
+        models = [
+            pack_mstat(mid, st, pv["tokens"])
+            for mid, st in sorted(pv["model_stats"].items(), key=lambda x: -x[1]["tokens"])
+        ]
+        top_sess = []
+        for sid, s in sess_agg.items():
+            if sid in pv["sessions"]:
+                top_sess.append(
+                    {
+                        "id": sid,
+                        "title": (s["title"] or sid)[:60],
+                        "tokens": s["tokens"],
+                        "fmt": format_token_lx(s["tokens"]),
+                        "turns": s["turns"],
+                        "project_name": s["project_name"],
+                    }
+                )
+        top_sess.sort(key=lambda x: -x["tokens"])
+        durs = sorted(pv["durations"])
+        avg_dur = int(round(sum(durs) / len(durs))) if durs else 0
+        turns = pv["turns"] or 0
+        by_provider.append(
+            {
+                "provider": pid,
+                "tokens": pv["tokens"],
+                "fmt": format_token_lx(pv["tokens"]),
+                "share": round(pv["tokens"] / total * 100, 1) if total else 0,
+                "turns": turns,
+                "avg": round(pv["tokens"] / turns) if turns else 0,
+                "avg_fmt": format_token_lx(pv["tokens"] / turns) if turns else "0",
+                "input": pv["input"],
+                "output": pv["output"] + pv["reasoning"],
+                "reasoning": pv["reasoning"],
+                "cache": pv["cache_read"] + pv["cache_write"],
+                "cache_hit": cache_hit_rate(pv["cache_read"], pv["cache_write"], pv["input"]),
+                "sessions": len(pv["sessions"]),
+                "models_count": len(models),
+                "last": pv["last"],
+                "last_label": datetime.fromtimestamp(pv["last"] / 1000).strftime("%m-%d %H:%M") if pv["last"] else "",
+                "avg_duration_ms": avg_dur,
+                "avg_duration_fmt": format_duration_ms(avg_dur),
+                "p50_duration_ms": percentile(durs, 50),
+                "p50_duration_fmt": format_duration_ms(percentile(durs, 50)),
+                "models": models,
+                "top_sessions": top_sess[:8],
+            }
+        )
+
+    return {"by_model": by_model, "by_provider": by_provider, "by_project": by_project, "by_session": by_session}
 
 
 def get_days_hourly(dates: List[str]) -> Dict[str, Any]:
@@ -1523,12 +1830,15 @@ def export_csv(range_key: str) -> str:
             "project",
             "directory",
             "model",
+            "provider",
             "input",
             "output",
             "reasoning",
             "cache_read",
             "cache_write",
             "total",
+            "duration_ms",
+            "finish",
         ]
     )
     for it in items:
@@ -1541,12 +1851,15 @@ def export_csv(range_key: str) -> str:
                 it["project_name"],
                 it["directory"],
                 it["model"],
+                it.get("provider") or "",
                 it["input"],
                 it["output"],
                 it["reasoning"],
                 it["cache_read"],
                 it["cache_write"],
                 it["total"],
+                it.get("duration", 0),
+                it.get("finish") or "",
             ]
         )
     return buf.getvalue()
