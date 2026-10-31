@@ -4,7 +4,7 @@ Xiaomi MiMo Token Statistics
 ============================
 本地 Token 用量统计服务（纯标准库，零第三方依赖）。
 
-数据源：~/.local/share/mimocode/mimocode.db
+数据源：本机 mimocode.db（自动探测 MiMoCode 数据目录，可用 --db 或 MIMO_DB_PATH 指定）
 算法对齐 MiMo Desktop：assistant 消息 tokens =
   input + output + reasoning + cache.read + cache.write
   （优先使用 tokens.total 字段）
@@ -43,7 +43,57 @@ if IS_WINDOWS:
 else:
     APP_DATA_DIR = Path.home() / "Library" / "Application Support" / "Xiaomi MiMo"
 
-MIMO_DB_PATH = Path.home() / ".local" / "share" / "mimocode" / "mimocode.db"
+# mimocode.db 历史默认位置（旧版本 / 目录联接兼容）
+LEGACY_DB_PATH = Path.home() / ".local" / "share" / "mimocode" / "mimocode.db"
+
+
+def db_search_candidates() -> List[Path]:
+    """按优先级返回 mimocode.db 候选路径（去重、保序）。
+
+    优先级：MIMO_DB_PATH 环境变量 > MIMOCODE_HOME/MIMOCODE_DATA_DIR
+    > Windows 各盘符 \\mimocode\\data\\ > XDG_DATA_HOME > 旧版 ~/.local/share。
+    """
+    cands: List[Path] = []
+    seen = set()
+
+    def add(p: Path) -> None:
+        key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            cands.append(p)
+
+    env_db = os.environ.get("MIMO_DB_PATH")
+    if env_db:
+        add(Path(env_db).expanduser())
+    for key in ("MIMOCODE_HOME", "MIMOCODE_DATA_DIR"):
+        val = os.environ.get(key)
+        if val:
+            home = Path(val).expanduser()
+            add(home / "data" / "mimocode.db")
+            add(home / "mimocode.db")
+    if IS_WINDOWS:
+        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            add(Path(f"{letter}:/mimocode/data/mimocode.db"))
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME")
+        if xdg:
+            add(Path(xdg) / "mimocode" / "mimocode.db")
+    add(LEGACY_DB_PATH)
+    return cands
+
+
+def resolve_db_path() -> Path:
+    """返回第一个实际存在的 mimocode.db；都不存在时回退旧默认路径（供报错提示）。"""
+    for cand in db_search_candidates():
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return LEGACY_DB_PATH
+
+
+MIMO_DB_PATH = resolve_db_path()
 COOKIE_CANDIDATES = [
     APP_DATA_DIR / "Partitions" / "xiaomi-account" / "Network" / "Cookies",
     APP_DATA_DIR / "Partitions" / "xiaomi-account" / "Cookies",
@@ -121,8 +171,12 @@ def cache_hit_rate(cr: int, cw: int, inp: int) -> int:
 
 
 def open_db() -> sqlite3.Connection:
-    if not MIMO_DB_PATH.exists():
-        raise FileNotFoundError(f"未找到 mimocode.db: {MIMO_DB_PATH}")
+    global MIMO_DB_PATH
+    if not MIMO_DB_PATH.is_file():
+        MIMO_DB_PATH = resolve_db_path()
+    if not MIMO_DB_PATH.is_file():
+        searched = "\n".join(f"    - {p}" for p in db_search_candidates())
+        raise FileNotFoundError(f"未找到 mimocode.db，已搜索：\n{searched}")
     uri = MIMO_DB_PATH.resolve().as_uri() + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=8)
     conn.row_factory = sqlite3.Row
@@ -1565,7 +1619,10 @@ def get_user_quota() -> Dict[str, Any]:
 
 
 def health_status() -> Dict[str, Any]:
-    exists = MIMO_DB_PATH.exists()
+    global MIMO_DB_PATH
+    if not MIMO_DB_PATH.is_file():
+        MIMO_DB_PATH = resolve_db_path()
+    exists = MIMO_DB_PATH.is_file()
     size = MIMO_DB_PATH.stat().st_size if exists else 0
     msg_count = None
     sess_count = None
@@ -1587,6 +1644,7 @@ def health_status() -> Dict[str, Any]:
         "ok": exists and err is None,
         "db_path": str(MIMO_DB_PATH),
         "db_exists": exists,
+        "db_searched": [str(p) for p in db_search_candidates()],
         "db_size": size,
         "db_size_fmt": format_token_lx(size) if size else "0",
         "messages": msg_count,
@@ -2044,7 +2102,13 @@ def main() -> None:
     print("  Xiaomi MiMo Token Statistics")
     print("=" * 56)
     print(f"  数据库 : {MIMO_DB_PATH}")
-    print(f"  状态   : {'已找到' if MIMO_DB_PATH.exists() else '未找到（请确认 MiMo Desktop 已使用过）'}")
+    if MIMO_DB_PATH.is_file():
+        print("  状态   : 已找到")
+    else:
+        print("  状态   : 未找到（请确认 MiMo Desktop 已使用过，或用 --db 指定路径）")
+        print("  已搜索 :")
+        for cand in db_search_candidates():
+            print(f"    - {cand}")
     print(f"  前端   : {FRONTEND_ROOT / 'index.html'}")
     print(f"  地址   : http://{args.host}:{args.port}/")
     if AUTH_ENABLED:

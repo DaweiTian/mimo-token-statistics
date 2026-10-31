@@ -31,9 +31,14 @@
 |----|------|
 | Python | 3.9+（仅标准库） |
 | 数据 | 本机安装并使用过 Xiaomi MiMo Desktop |
-| 数据库 | `~/.local/share/mimocode/mimocode.db` |
+| 数据库 | 本机 `mimocode.db`（启动时自动探测） |
 
-Windows 路径同样为：`C:\Users\<你>\.local\share\mimocode\mimocode.db`
+数据库按以下优先级自动探测，命中即用：
+
+1. `--db` 参数或 `MIMO_DB_PATH` 环境变量指定的完整路径
+2. `$MIMOCODE_HOME/data/mimocode.db`（MiMoCode 数据目录迁移后的新位置，如 `D:\mimocode\data\mimocode.db`）
+3. 各盘符下 `\mimocode\data\mimocode.db`
+4. 旧版位置 `~/.local/share/mimocode/mimocode.db`
 
 ## 快速开始
 
@@ -100,7 +105,7 @@ Windows 可双击 `启动统计服务.bat`；结束时可用 `停止统计服务
 
 | 路径 | 用途 |
 |------|------|
-| `~/.local/share/mimocode/mimocode.db` | 会话与消息 token（必需） |
+| 本机 `mimocode.db`（自动探测，见「环境要求」） | 会话与消息 token（必需） |
 | Windows：`%APPDATA%\Xiaomi MiMo\Partitions\xiaomi-account\...\Cookies` | 可选：SSO cookie，供 `/api/quota` 查询周配额 |
 | macOS：`~/Library/Application Support/Xiaomi MiMo/...` | 同上 |
 
@@ -152,7 +157,7 @@ Windows 可双击 `启动统计服务.bat`；结束时可用 `停止统计服务
 ## 常见问题
 
 **页面提示找不到数据库**  
-先确认 MiMo Desktop 已登录并产生过会话；或用 `--db` 指定完整路径。
+先确认 MiMo Desktop 已登录并产生过会话；服务启动时会打印「已搜索」的候选路径清单，可对照确认数据库实际位置，再用 `--db`（或 `MIMO_DB_PATH` 环境变量）指定完整路径。
 
 **排行里出现两个很像的模型**  
 可能来自不同入口或客户端阶段：`mimo-flash` / `mimo-pro` 是 Smart 自动路由结果；`mimo-x-flash-preview` / `mimo-x-pro-preview` 是常规 flash / pro；`mimo-auto` 是旧版 mimocode CLI 模型。服务按数据源原样展示，不会自动合并。
