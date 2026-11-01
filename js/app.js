@@ -430,7 +430,7 @@
       }`;
     }
     set("#kpi-cache", (t.cache_hit ?? 0) + "%");
-    set("#kpi-cache-meta", `入 ${formatTok(t.input)} · 出 ${formatTok(t.output)} · 缓存 ${formatTok(t.cache)}`);
+    set("#kpi-cache-meta", `入 ${formatTok(t.input)} · 出 ${fmtOut(t.output, t.reasoning)} · 缓存 ${formatTok(t.cache)}`);
     set("#kpi-active", `${act.active_days ?? 0} 天`);
     set(
       "#kpi-active-meta",
@@ -1189,6 +1189,11 @@
     return `${n.toFixed(1).replace(/\.0$/, "")} tok/s`;
   }
 
+  // 「出」对齐官方控制台口径：output + reasoning（推理 token 计入输出）
+  function fmtOut(output, reasoning) {
+    return formatTok((Number(output) || 0) + (Number(reasoning) || 0));
+  }
+
   function sortRankItems(list, mode, tokensKey = "tokens") {
     const arr = list.slice();
     const num = (x, k) => Number(x?.[k]) || 0;
@@ -1262,7 +1267,7 @@
         </div>
         <div class="rank-detail-grid">
           <div class="mini-row"><span class="n">请求 / 次均</span><span class="v">${exact(turns)} 次/${m.avg_fmt || formatTok(turns ? m.tokens / turns : 0)}</span></div>
-          <div class="mini-row"><span class="n">入/出/缓存</span><span class="v">${formatTok(m.input)} / ${formatTok(m.output)} / ${formatTok(m.cache)}</span></div>
+          <div class="mini-row"><span class="n">入/出/缓存</span><span class="v" title="出 = 输出 ${formatTok(m.output)} + 推理 ${formatTok(m.reasoning)}（对齐官方口径）">${formatTok(m.input)} / ${fmtOut(m.output, m.reasoning)} / ${formatTok(m.cache)}</span></div>
           <div class="mini-row"><span class="n">会话</span><span class="v">${m.sessions || 0}</span></div>
           <div class="mini-row"><span class="n">命中率</span><span class="v">${m.cache_hit}%</span></div>
           <div class="mini-row"><span class="n">平均响应</span><span class="v">${m.avg_duration_fmt || "—"}</span></div>
@@ -1395,7 +1400,7 @@
         </div>
         <div class="rank-detail-grid">
           <div class="mini-row"><span class="n">请求 / 次均</span><span class="v">${exact(p.turns || 0)} 次/${p.avg_fmt || "0"}</span></div>
-          <div class="mini-row"><span class="n">入/出/缓存</span><span class="v">${formatTok(p.input)} / ${formatTok(p.output)} / ${formatTok(p.cache)}</span></div>
+          <div class="mini-row"><span class="n">入/出/缓存</span><span class="v" title="出 = 输出 ${formatTok(p.output)} + 推理 ${formatTok(p.reasoning)}（对齐官方口径）">${formatTok(p.input)} / ${fmtOut(p.output, p.reasoning)} / ${formatTok(p.cache)}</span></div>
           <div class="mini-row"><span class="n">命中率</span><span class="v">${p.cache_hit}%</span></div>
           <div class="mini-row"><span class="n">响应 p50 / 均值</span><span class="v">${p.p50_duration_fmt || "—"} / ${p.avg_duration_fmt || "—"}</span></div>
           <div class="mini-row"><span class="n">首 token</span><span class="v">${p.ttft_p50_fmt || "—"}</span></div>
@@ -1720,7 +1725,7 @@
           <div class="dk dk-io-desktop"><div class="l">入 / 出 / 缓存</div>
             <div class="v v-io">
               <span class="io-item"><em>入</em>${formatTok(t.input)}</span>
-              <span class="io-item"><em>出</em>${formatTok(t.output)}</span>
+              <span class="io-item"><em>出</em>${fmtOut(t.output, t.reasoning)}</span>
               <span class="io-item"><em>缓存</em>${formatTok(cache)}</span>
             </div>
           </div>
@@ -1730,7 +1735,7 @@
           <div class="dk dk-io-mobile"><div class="l">入 / 出 / 缓存 · 命中率</div>
             <div class="v v-io">
               <span class="io-item"><em>入</em>${formatTok(t.input)}</span>
-              <span class="io-item"><em>出</em>${formatTok(t.output)}</span>
+              <span class="io-item"><em>出</em>${fmtOut(t.output, t.reasoning)}</span>
               <span class="io-item"><em>缓存</em>${formatTok(cache)}</span>
               <span class="io-item"><em>命中</em>${t.cache_hit}%</span>
             </div>
@@ -1798,12 +1803,12 @@
               t.duration_fmt && t.duration_fmt !== "—" ? ` <span class="t-dur">${escapeHtml(t.duration_fmt)}</span>` : ""
             }</div>
             <div class="t-tok">${formatTok(t.total)} · 命中 ${hit}%</div>
-            <div class="t-bar" title="入/出/缓存 ${formatTok(t.input)} / ${formatTok(t.output)} / ${formatTok(cache)}">
+            <div class="t-bar" title="入/出/缓存 ${formatTok(t.input)} / ${fmtOut(t.output, t.reasoning)} / ${formatTok(cache)}">
               <i style="width:${pIn}%;background:var(--blue)"></i>
               <i style="width:${pOut}%;background:var(--violet)"></i>
               <i style="width:${pCache}%;background:var(--cyan)"></i>
             </div>
-            <div class="t-io">入/出/缓存 ${formatTok(t.input)} / ${formatTok(t.output)} / ${formatTok(cache)}</div>
+            <div class="t-io">入/出/缓存 ${formatTok(t.input)} / ${fmtOut(t.output, t.reasoning)} / ${formatTok(cache)}</div>
             <div class="t-time">${escapeHtml(t.time_label)}</div>
           </div>`;
             })
