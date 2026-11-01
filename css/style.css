@@ -638,7 +638,7 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
 /* ── KPI ─────────────────────────────────────────────────── */
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 12px;
 }
 .kpi-card {
@@ -1008,31 +1008,32 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 16px;
-  align-items: start;
-}
-/* 两侧都未展开明细时，卡片高度对齐 */
-.top-grid:has(#day-detail:not(.open)):has(#hour-detail:not(.open)) {
   align-items: stretch;
 }
+/* 卡片始终等高：一侧展开明细时另一侧图表拉伸填满，避免行尾留白 */
 .top-grid > .panel {
   min-width: 0;
   width: 100%;
-}
-.top-grid:has(#day-detail:not(.open)):has(#hour-detail:not(.open)) > .panel {
   display: flex;
   flex-direction: column;
 }
-.top-grid:has(#day-detail:not(.open)):has(#hour-detail:not(.open)) .heatmap-wrap,
-.top-grid:has(#day-detail:not(.open)):has(#hour-detail:not(.open)) .wd-hour-wrap,
-.top-grid:has(#day-detail:not(.open)):has(#hour-detail:not(.open)) .hour-legend {
+.top-grid .panel-head,
+.top-grid .hour-legend,
+.top-grid .day-detail {
   flex-shrink: 0;
 }
-.top-grid:has(#day-detail:not(.open)):has(#hour-detail:not(.open)) .heatmap-scroll {
+.top-grid .heatmap-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.top-grid .heatmap-scroll {
   flex: 1;
   display: flex;
   align-items: center;
 }
-.top-grid:has(#day-detail:not(.open)):has(#hour-detail:not(.open)) .hourly-chart {
+.top-grid .hourly-chart {
   flex: 1;
   min-height: 168px;
   height: auto;
@@ -1917,7 +1918,7 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
     height: 32px;
   }
   .range-tab { padding: 6px 10px; font-size: 12px; }
-  .hourly-chart { height: 130px; gap: 2px; }
+  .hourly-chart { min-height: 130px; gap: 2px; }
 
   .heatmap-grid {
     grid-template-rows: repeat(7, 14px);
@@ -2226,6 +2227,8 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
   flex-direction: column;
   gap: 8px;
   cursor: default;
+  overflow: hidden;
+  min-width: 0;
 }
 .rank-detail-head {
   display: flex;
@@ -2257,7 +2260,8 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
 }
 .rank-detail-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  /* 自适应列数：窄卡自动单列，避免 nowrap 数值把网格撑破卡片 */
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   gap: 4px 16px;
 }
 .rank-detail-cols {
@@ -2307,6 +2311,7 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
   padding: 5px 0;
   border-bottom: 1px dashed var(--border-subtle);
   cursor: default;
+  min-width: 0;
 }
 .rank-detail .mini-row:last-child { border-bottom: none; }
 .rank-detail .mini-row .n {
@@ -2319,7 +2324,11 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   color: var(--text);
-  white-space: nowrap;
+  /* 长数值（如入/出/缓存）允许换行，禁止撑破网格列 */
+  white-space: normal;
+  text-align: right;
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 .rank-detail .mini-row[data-session]:hover {
   color: var(--accent);

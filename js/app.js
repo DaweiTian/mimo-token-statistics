@@ -436,6 +436,18 @@
       "#kpi-active-meta",
       `区间 ${act.total_days ?? 0} 天 · 最长连续 ${act.max_streak ?? 0} 天${act.current_streak ? ` · 当前 ${act.current_streak} 天` : ""}`
     );
+    set("#kpi-ttft", t.ttft_p50_fmt || "—");
+    set(
+      "#kpi-ttft-meta",
+      t.ttft_samples ? `p50 · p90 ${t.ttft_p90_fmt} · 样本 ${exact(t.ttft_samples)}` : "暂无分片时间样本"
+    );
+    set("#kpi-speed", t.speed_p50_fmt || "—");
+    set(
+      "#kpi-speed-meta",
+      t.speed_samples
+        ? `p50 · 吞吐 ${t.thru_p50_fmt || "—"} · 样本 ${exact(t.speed_samples)}`
+        : "暂无生成速度样本"
+    );
     set("#kpi-latency", t.duration_p50_fmt || "—");
     set(
       "#kpi-latency-meta",
@@ -635,6 +647,8 @@
           <div class="ss-item"><span class="ss-l">请求</span><span class="ss-v">${exact(payload.turns)}</span></div>
           <div class="ss-item"><span class="ss-l">次均</span><span class="ss-v">${escapeHtml(avg)}</span></div>
           <div class="ss-item"><span class="ss-l">命中率</span><span class="ss-v">${payload.cache_hit ?? 0}%</span></div>
+          ${payload.ttft_p50_fmt ? `<div class="ss-item"><span class="ss-l">首token</span><span class="ss-v">${escapeHtml(payload.ttft_p50_fmt)}</span></div>` : ""}
+          ${payload.speed_p50_fmt ? `<div class="ss-item"><span class="ss-l">生成速度</span><span class="ss-v">${escapeHtml(payload.speed_p50_fmt)}</span></div>` : ""}
         </div>
         <div class="ss-io"><span>入 ${formatTok(payload.input)}</span><span>出 ${formatTok(payload.output)}</span><span>缓存 ${formatTok(payload.cache)}</span></div>`;
     }
@@ -733,6 +747,8 @@
           turns: d.turns,
           avg_fmt: d.avg_fmt,
           cache_hit: d.cache_hit,
+          ttft_p50_fmt: d.ttft_p50_fmt,
+          speed_p50_fmt: d.speed_p50_fmt,
           input: d.input,
           output: d.output,
           cache: d.cache,
@@ -1167,6 +1183,12 @@
     return n >= 10 ? `${n.toFixed(1).replace(/\.0$/, "")}%` : `${n.toFixed(1)}%`;
   }
 
+  function fmtSpeed(v) {
+    const n = Number(v) || 0;
+    if (n <= 0) return "—";
+    return `${n.toFixed(1).replace(/\.0$/, "")} tok/s`;
+  }
+
   function sortRankItems(list, mode, tokensKey = "tokens") {
     const arr = list.slice();
     const num = (x, k) => Number(x?.[k]) || 0;
@@ -1244,6 +1266,8 @@
           <div class="mini-row"><span class="n">会话</span><span class="v">${m.sessions || 0}</span></div>
           <div class="mini-row"><span class="n">命中率</span><span class="v">${m.cache_hit}%</span></div>
           <div class="mini-row"><span class="n">平均响应</span><span class="v">${m.avg_duration_fmt || "—"}</span></div>
+          <div class="mini-row"><span class="n">首 token</span><span class="v">${m.ttft_p50_fmt || "—"}</span></div>
+          <div class="mini-row"><span class="n">生成速度</span><span class="v"${m.speed_n ? ` title="可信样本 ${m.speed_n} 条"` : ""}>${fmtSpeed(m.speed_p50)}</span></div>
         </div>
         <div class="rank-detail-title">主要会话</div>
         <div class="rank-detail-list">
@@ -1374,6 +1398,8 @@
           <div class="mini-row"><span class="n">入/出/缓存</span><span class="v">${formatTok(p.input)} / ${formatTok(p.output)} / ${formatTok(p.cache)}</span></div>
           <div class="mini-row"><span class="n">命中率</span><span class="v">${p.cache_hit}%</span></div>
           <div class="mini-row"><span class="n">响应 p50 / 均值</span><span class="v">${p.p50_duration_fmt || "—"} / ${p.avg_duration_fmt || "—"}</span></div>
+          <div class="mini-row"><span class="n">首 token</span><span class="v">${p.ttft_p50_fmt || "—"}</span></div>
+          <div class="mini-row"><span class="n">生成速度</span><span class="v"${p.speed_n ? ` title="可信样本 ${p.speed_n} 条"` : ""}>${fmtSpeed(p.speed_p50)}</span></div>
           <div class="mini-row"><span class="n">会话</span><span class="v">${p.sessions || 0}</span></div>
           <div class="mini-row"><span class="n">最近</span><span class="v">${escapeHtml(p.last_label || "—")}</span></div>
         </div>
@@ -1699,6 +1725,8 @@
             </div>
           </div>
           <div class="dk dk-hit-desktop"><div class="l">命中率</div><div class="v">${t.cache_hit}%</div></div>
+          <div class="dk"><div class="l">首 token</div><div class="v">${t.ttft_p50_fmt || "—"}</div></div>
+          <div class="dk"><div class="l">生成速度</div><div class="v">${t.speed_p50_fmt || "—"}</div></div>
           <div class="dk dk-io-mobile"><div class="l">入 / 出 / 缓存 · 命中率</div>
             <div class="v v-io">
               <span class="io-item"><em>入</em>${formatTok(t.input)}</span>
@@ -1763,6 +1791,10 @@
               return `
           <div class="turn-item">
             <div class="t-model">${escapeHtml(t.model)}${
+              t.ttft_fmt && t.ttft_fmt !== "—" ? ` <span class="t-dur" title="首 token">${escapeHtml(t.ttft_fmt)}</span>` : ""
+            }${
+              t.speed > 0 ? ` <span class="t-dur" title="生成速度">${fmtSpeed(t.speed)}</span>` : ""
+            }${
               t.duration_fmt && t.duration_fmt !== "—" ? ` <span class="t-dur">${escapeHtml(t.duration_fmt)}</span>` : ""
             }</div>
             <div class="t-tok">${formatTok(t.total)} · 命中 ${hit}%</div>

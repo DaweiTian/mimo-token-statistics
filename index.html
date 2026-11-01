@@ -101,6 +101,16 @@
           <div class="kpi-meta" id="kpi-active-meta">—</div>
         </article>
         <article class="kpi-card">
+          <div class="kpi-label">首 token</div>
+          <div class="kpi-value" id="kpi-ttft">—</div>
+          <div class="kpi-meta" id="kpi-ttft-meta">—</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-label">生成速度</div>
+          <div class="kpi-value" id="kpi-speed">—</div>
+          <div class="kpi-meta" id="kpi-speed-meta">—</div>
+        </article>
+        <article class="kpi-card">
           <div class="kpi-label">请求时长</div>
           <div class="kpi-value" id="kpi-latency">—</div>
           <div class="kpi-meta" id="kpi-latency-meta">—</div>
@@ -476,6 +486,7 @@
           <li><code>mimo-flash</code> / <code>mimo-pro</code>：桌面端 <strong>Smart</strong> 入口自动路由后的具体模型；<code>mimo-x-flash-preview</code> / <code>mimo-x-pro-preview</code>：未走 Smart 路由的常规 flash / pro；<code>mimo-auto</code>：旧版 mimocode CLI 的模型 ID。</li>
           <li>不同入口的模型 ID 会按数据源原样并列展示，不自动合并。</li>
           <li>总消耗 = input + output + reasoning + cache.read + cache.write（存在 <code>tokens.total</code> 时优先使用）。</li>
+          <li>首 token 时间 = 消息创建到首个流式分片的间隔；生成速度 = (output+reasoning) ÷ 分片流式时长（剔除时间戳失真样本）；吞吐 = (output+reasoning) ÷ 全程耗时，含排队与工具执行，偏保守。</li>
         </ul>
       </div>
     </div>

@@ -180,6 +180,23 @@ def percentile(sorted_vals: List[int], p: float) -> int:
     return int(round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo)))
 
 
+def percentile_f(sorted_vals: List[float], p: float) -> float:
+    """同 percentile，保留 1 位小数（用于 tok/s 这类小数指标）。"""
+    if not sorted_vals:
+        return 0.0
+    k = (len(sorted_vals) - 1) * p / 100.0
+    lo = int(k)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    return round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo), 1)
+
+
+def format_speed(v: float) -> str:
+    if not v or v <= 0:
+        return "—"
+    s = f"{v:.1f}".rstrip("0").rstrip(".")
+    return f"{s} tok/s"
+
+
 def format_duration_ms(ms: int) -> str:
     if ms <= 0:
         return "—"
@@ -349,6 +366,104 @@ _FULL_META: Optional[Dict[str, Any]] = None
 _FULL_ITEMS_AT = 0.0
 _FULL_ITEMS_TTL = 180.0  # 一次全量扫描后，各时间范围共用内存结果
 
+# 生成速度可信上限：分片时间戳失真（一次性落库）时算出的 tok/s 会远超真实解码速度
+SPEED_MAX_TOK_S = 300.0
+
+_PART_SPANS: Optional[Dict[str, Dict[str, int]]] = None
+_PART_SPANS_AT = 0.0
+
+
+def load_part_spans(force: bool = False) -> Dict[str, Dict[str, int]]:
+    """message_id -> {first_ts, gen_ms}（来自 part 表的流式分片时间）。
+
+    first_ts：首个非 synthetic 内容分片（reasoning/text/tool）的创建时间，用于估算首 token 时间；
+    gen_ms：reasoning/text 分片 (updated-created) 之和，用于估算纯生成速度。
+    """
+    global _PART_SPANS, _PART_SPANS_AT
+    now = time.time()
+    if not force and _PART_SPANS is not None and now - _PART_SPANS_AT < _FULL_ITEMS_TTL:
+        return _PART_SPANS
+
+    conn = open_db()
+    try:
+        c = conn.cursor()
+        try:
+            c.execute(
+                """
+                SELECT message_id, time_created, time_updated,
+                       json_extract(data, '$.type') AS ptype,
+                       json_extract(data, '$.synthetic') AS syn
+                FROM part
+                """
+            )
+            raw_rows = [
+                (r["message_id"], int(r["time_created"] or 0), int(r["time_updated"] or 0), r["ptype"], bool(r["syn"]))
+                for r in c.fetchall()
+            ]
+        except Exception:
+            c.execute("SELECT message_id, time_created, time_updated, data FROM part")
+            raw_rows = []
+            for r in c.fetchall():
+                try:
+                    pd = json.loads(r["data"] or "")
+                except Exception:
+                    continue
+                if not isinstance(pd, dict):
+                    continue
+                raw_rows.append(
+                    (r["message_id"], int(r["time_created"] or 0), int(r["time_updated"] or 0), pd.get("type"), bool(pd.get("synthetic")))
+                )
+    finally:
+        conn.close()
+
+    spans: Dict[str, Dict[str, int]] = {}
+    for msg_id, tc, tu, ptype, syn in raw_rows:
+        if syn or not msg_id or not tc:
+            continue
+        sp = spans.setdefault(msg_id, {"first_ts": 0, "gen_ms": 0})
+        if ptype in ("reasoning", "text", "tool"):
+            if not sp["first_ts"] or tc < sp["first_ts"]:
+                sp["first_ts"] = tc
+        if ptype in ("reasoning", "text") and tu and tu > tc:
+            sp["gen_ms"] += tu - tc
+    _PART_SPANS = spans
+    _PART_SPANS_AT = now
+    return spans
+
+
+def attach_speed(msg_id: Optional[str], parsed: Dict[str, Any]) -> Dict[str, Any]:
+    """为消息补充 ttft / gen_ms / speed / thru 字段并写回 parsed。
+
+    ttft：首个分片时间 − 消息创建（毫秒，0=不可用）；
+    speed：(output+reasoning) ÷ 生成活跃时长（tok/s，仅保留可信样本，0=不可用）；
+    thru：(output+reasoning) ÷ 全程耗时（tok/s，含排队/预填充/工具执行）。
+    """
+    gen_tokens = int(parsed.get("output") or 0) + int(parsed.get("reasoning") or 0)
+    duration = int(parsed.get("duration") or 0)
+    created = int(parsed.get("msg_time") or 0)
+    span = (load_part_spans().get(msg_id) if msg_id else None) or {}
+    first_ts = int(span.get("first_ts") or 0)
+    gen_ms = int(span.get("gen_ms") or 0)
+
+    ttft = 0
+    if first_ts and created and first_ts >= created:
+        ttft = first_ts - created
+        if duration and ttft > duration:
+            ttft = 0
+
+    thru = round(gen_tokens / duration * 1000, 1) if duration > 0 and gen_tokens > 0 else 0.0
+    speed = 0.0
+    if gen_ms >= 300 and gen_tokens >= 20:
+        sp = gen_tokens / gen_ms * 1000
+        if 1 <= sp <= SPEED_MAX_TOK_S:
+            speed = round(sp, 1)
+
+    parsed["ttft"] = ttft
+    parsed["gen_ms"] = gen_ms
+    parsed["speed"] = speed
+    parsed["thru"] = thru
+    return parsed
+
 
 def _load_session_meta() -> Dict[str, Any]:
     conn = open_db()
@@ -413,7 +528,7 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
         try:
             c.execute(
                 """
-                SELECT session_id, data, time_created
+                SELECT id, session_id, data, time_created
                 FROM message
                 WHERE json_extract(data, '$.role') = 'assistant'
                 """
@@ -422,7 +537,7 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
             if not rows:
                 raise sqlite3.OperationalError("empty json_extract")
         except Exception:
-            c.execute("SELECT session_id, data, time_created FROM message")
+            c.execute("SELECT id, session_id, data, time_created FROM message")
             rows = c.fetchall()
         meta = _load_session_meta()
     finally:
@@ -434,6 +549,7 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
         parsed = parse_tokens(r["data"])
         if not parsed:
             continue
+        attach_speed(r["id"], parsed)
         tc = parsed["msg_time"] or int(r["time_created"] or 0)
         sid = r["session_id"] or ""
         smeta = sessions.get(sid) or {}
@@ -577,6 +693,9 @@ def aggregate(range_key: str) -> Dict[str, Any]:
             "cache_read": 0,
             "cache_write": 0,
             "durations": [],
+            "ttfts": [],
+            "speeds": [],
+            "thrus": [],
             "model_stats": defaultdict(new_mstat),
             "sessions": set(),
             "last": 0,
@@ -599,6 +718,12 @@ def aggregate(range_key: str) -> Dict[str, Any]:
     total_turns = 0
     sum_in = sum_out = sum_reason = sum_cr = sum_cw = 0
     all_durations: List[int] = []
+    all_ttft: List[int] = []
+    all_speeds: List[float] = []
+    all_thrus: List[float] = []
+    model_ttft: Dict[str, List[int]] = defaultdict(list)
+    model_speeds: Dict[str, List[float]] = defaultdict(list)
+    model_thrus: Dict[str, List[float]] = defaultdict(list)
     tool_call_turns = 0
 
     # heatmap: always fill from wider window
@@ -679,6 +804,19 @@ def aggregate(range_key: str) -> Dict[str, Any]:
             pv["durations"].append(it["duration"])
         pv["last"] = max(pv["last"], it["time"])
         bump_mstat(pv["model_stats"][mid], it, t)
+
+        if it.get("ttft", 0) > 0:
+            all_ttft.append(it["ttft"])
+            model_ttft[mid].append(it["ttft"])
+            pv["ttfts"].append(it["ttft"])
+        if it.get("speed", 0) > 0:
+            all_speeds.append(it["speed"])
+            model_speeds[mid].append(it["speed"])
+            pv["speeds"].append(it["speed"])
+        if it.get("thru", 0) > 0:
+            all_thrus.append(it["thru"])
+            model_thrus[mid].append(it["thru"])
+            pv["thrus"].append(it["thru"])
 
         sid = it["session_id"]
         if sid:
@@ -787,6 +925,9 @@ def aggregate(range_key: str) -> Dict[str, Any]:
         top_sess.sort(key=lambda x: -x["tokens"])
         durs = sorted(model_durations.get(mid) or [])
         avg_dur = int(round(sum(durs) / len(durs))) if durs else 0
+        ttft_vals = sorted(model_ttft.get(mid) or [])
+        speed_vals = sorted(model_speeds.get(mid) or [])
+        thru_vals = sorted(model_thrus.get(mid) or [])
         by_model.append(
             {
                 "model": mid,
@@ -806,6 +947,11 @@ def aggregate(range_key: str) -> Dict[str, Any]:
                 "last_label": datetime.fromtimestamp(m.get("last", 0) / 1000).strftime("%m-%d %H:%M") if m.get("last") else "",
                 "avg_duration_ms": avg_dur,
                 "avg_duration_fmt": format_duration_ms(avg_dur),
+                "ttft_p50_ms": percentile(ttft_vals, 50),
+                "ttft_p50_fmt": format_duration_ms(percentile(ttft_vals, 50)),
+                "speed_p50": percentile_f(speed_vals, 50),
+                "speed_n": len(speed_vals),
+                "thru_p50": percentile_f(thru_vals, 50),
                 "top_sessions": top_sess[:8],
             }
         )
@@ -833,6 +979,9 @@ def aggregate(range_key: str) -> Dict[str, Any]:
         durs = sorted(pv["durations"])
         avg_dur = int(round(sum(durs) / len(durs))) if durs else 0
         turns = pv["turns"] or 0
+        ttft_vals = sorted(pv.get("ttfts") or [])
+        speed_vals = sorted(pv.get("speeds") or [])
+        thru_vals = sorted(pv.get("thrus") or [])
         by_provider.append(
             {
                 "provider": pid,
@@ -855,6 +1004,11 @@ def aggregate(range_key: str) -> Dict[str, Any]:
                 "avg_duration_fmt": format_duration_ms(avg_dur),
                 "p50_duration_ms": percentile(durs, 50),
                 "p50_duration_fmt": format_duration_ms(percentile(durs, 50)),
+                "ttft_p50_ms": percentile(ttft_vals, 50),
+                "ttft_p50_fmt": format_duration_ms(percentile(ttft_vals, 50)),
+                "speed_p50": percentile_f(speed_vals, 50),
+                "speed_n": len(speed_vals),
+                "thru_p50": percentile_f(thru_vals, 50),
                 "models": models,
                 "top_sessions": top_sess[:8],
             }
@@ -1060,6 +1214,16 @@ def aggregate(range_key: str) -> Dict[str, Any]:
     dur_max = durs_sorted[-1] if durs_sorted else 0
     dur_avg = int(round(sum(durs_sorted) / len(durs_sorted))) if durs_sorted else 0
 
+    # ── 首 token / 速度分位数 ──
+    ttft_sorted = sorted(all_ttft)
+    speed_sorted = sorted(all_speeds)
+    thru_sorted = sorted(all_thrus)
+    ttft_p50 = percentile(ttft_sorted, 50)
+    ttft_p90 = percentile(ttft_sorted, 90)
+    speed_p50 = percentile_f(speed_sorted, 50)
+    speed_p90 = percentile_f(speed_sorted, 90)
+    thru_p50 = percentile_f(thru_sorted, 50)
+
     # ── 环比：与上一个等长周期对比（today 与昨天同一时刻对比；all 不比） ──
     trend: Optional[Dict[str, Any]] = None
     rk = (range_key or "7").lower()
@@ -1136,6 +1300,18 @@ def aggregate(range_key: str) -> Dict[str, Any]:
             "duration_avg_ms": dur_avg,
             "duration_avg_fmt": format_duration_ms(dur_avg),
             "duration_samples": len(durs_sorted),
+            "ttft_p50_ms": ttft_p50,
+            "ttft_p50_fmt": format_duration_ms(ttft_p50),
+            "ttft_p90_ms": ttft_p90,
+            "ttft_p90_fmt": format_duration_ms(ttft_p90),
+            "ttft_samples": len(ttft_sorted),
+            "speed_p50": speed_p50,
+            "speed_p50_fmt": format_speed(speed_p50),
+            "speed_p90": speed_p90,
+            "speed_samples": len(speed_sorted),
+            "thru_p50": thru_p50,
+            "thru_p50_fmt": format_speed(thru_p50),
+            "thru_samples": len(thru_sorted),
         },
         "activity": {
             "active_days": active_days,
@@ -1229,7 +1405,7 @@ def session_detail(session_id: str) -> Dict[str, Any]:
         )
         meta = c.fetchone()
         c.execute(
-            "SELECT data, time_created FROM message WHERE session_id = ? ORDER BY time_created ASC",
+            "SELECT id, data, time_created FROM message WHERE session_id = ? ORDER BY time_created ASC",
             (session_id,),
         )
         rows = c.fetchall()
@@ -1252,12 +1428,22 @@ def session_detail(session_id: str) -> Dict[str, Any]:
     providers: Dict[str, Dict[str, int]] = defaultdict(lambda: {
         "tokens": 0, "turns": 0, "input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0,
     })
+    sess_ttft: List[int] = []
+    sess_speed: List[float] = []
+    sess_thru: List[float] = []
 
-    for raw, tcreated in rows:
-        parsed = parse_tokens(raw["data"] if isinstance(raw, sqlite3.Row) else raw)
+    for r in rows:
+        parsed = parse_tokens(r["data"])
         if not parsed:
             continue
-        tc = parsed["msg_time"] or int(tcreated or 0)
+        attach_speed(r["id"], parsed)
+        tc = parsed["msg_time"] or int(r["time_created"] or 0)
+        if parsed.get("ttft", 0) > 0:
+            sess_ttft.append(parsed["ttft"])
+        if parsed.get("speed", 0) > 0:
+            sess_speed.append(parsed["speed"])
+        if parsed.get("thru", 0) > 0:
+            sess_thru.append(parsed["thru"])
         totals["tokens"] += parsed["total"]
         totals["input"] += parsed["input"]
         totals["output"] += parsed["output"]
@@ -1289,6 +1475,10 @@ def session_detail(session_id: str) -> Dict[str, Any]:
                 "provider": parsed.get("provider") or "unknown",
                 "duration": parsed.get("duration", 0),
                 "duration_fmt": format_duration_ms(parsed.get("duration", 0)),
+                "ttft": parsed.get("ttft", 0),
+                "ttft_fmt": format_duration_ms(parsed.get("ttft", 0)),
+                "speed": parsed.get("speed", 0.0),
+                "thru": parsed.get("thru", 0.0),
                 **{k: parsed[k] for k in ("input", "output", "reasoning", "cache_read", "cache_write", "total")},
             }
         )
@@ -1305,6 +1495,11 @@ def session_detail(session_id: str) -> Dict[str, Any]:
             **totals,
             "fmt": format_token_lx(totals["tokens"]),
             "cache_hit": cache_hit_rate(totals["cache_read"], totals["cache_write"], totals["input"]),
+            "ttft_p50_ms": percentile(sorted(sess_ttft), 50),
+            "ttft_p50_fmt": format_duration_ms(percentile(sorted(sess_ttft), 50)),
+            "speed_p50": percentile_f(sorted(sess_speed), 50),
+            "speed_p50_fmt": format_speed(percentile_f(sorted(sess_speed), 50)),
+            "thru_p50": percentile_f(sorted(sess_thru), 50),
         },
         "models": [
             pack_mstat(mid, st, totals["tokens"])
@@ -1459,11 +1654,17 @@ def aggregate_dates_ranks(dates: List[str]) -> Dict[str, Any]:
 
     model_agg: Dict[str, Dict[str, int]] = defaultdict(new_mstat)
     model_last: Dict[str, int] = {}
+    model_ttft: Dict[str, List[int]] = defaultdict(list)
+    model_speeds: Dict[str, List[float]] = defaultdict(list)
+    model_thrus: Dict[str, List[float]] = defaultdict(list)
     provider_agg: Dict[str, Dict[str, Any]] = defaultdict(
         lambda: {
             **new_mstat(),
             "last": 0,
             "durations": [],
+            "ttfts": [],
+            "speeds": [],
+            "thrus": [],
             "model_stats": defaultdict(new_mstat),
             "sessions": set(),
         }
@@ -1486,6 +1687,16 @@ def aggregate_dates_ranks(dates: List[str]) -> Dict[str, Any]:
         if it.get("duration", 0) > 0:
             pv["durations"].append(it["duration"])
         bump_mstat(pv["model_stats"][mid], it, t)
+
+        if it.get("ttft", 0) > 0:
+            model_ttft[mid].append(it["ttft"])
+            pv["ttfts"].append(it["ttft"])
+        if it.get("speed", 0) > 0:
+            model_speeds[mid].append(it["speed"])
+            pv["speeds"].append(it["speed"])
+        if it.get("thru", 0) > 0:
+            model_thrus[mid].append(it["thru"])
+            pv["thrus"].append(it["thru"])
 
         sid = it["session_id"]
         if sid:
@@ -1545,6 +1756,9 @@ def aggregate_dates_ranks(dates: List[str]) -> Dict[str, Any]:
                 )
         top_sess.sort(key=lambda x: -x["tokens"])
         turns = st["turns"] or 0
+        ttft_vals = sorted(model_ttft.get(mid) or [])
+        speed_vals = sorted(model_speeds.get(mid) or [])
+        thru_vals = sorted(model_thrus.get(mid) or [])
         by_model.append(
             {
                 "model": mid,
@@ -1564,6 +1778,11 @@ def aggregate_dates_ranks(dates: List[str]) -> Dict[str, Any]:
                 "last_label": datetime.fromtimestamp(model_last.get(mid, 0) / 1000).strftime("%m-%d %H:%M")
                 if model_last.get(mid)
                 else "",
+                "ttft_p50_ms": percentile(ttft_vals, 50),
+                "ttft_p50_fmt": format_duration_ms(percentile(ttft_vals, 50)),
+                "speed_p50": percentile_f(speed_vals, 50),
+                "speed_n": len(speed_vals),
+                "thru_p50": percentile_f(thru_vals, 50),
                 "top_sessions": top_sess[:8],
             }
         )
@@ -1669,6 +1888,9 @@ def aggregate_dates_ranks(dates: List[str]) -> Dict[str, Any]:
         durs = sorted(pv["durations"])
         avg_dur = int(round(sum(durs) / len(durs))) if durs else 0
         turns = pv["turns"] or 0
+        ttft_vals = sorted(pv.get("ttfts") or [])
+        speed_vals = sorted(pv.get("speeds") or [])
+        thru_vals = sorted(pv.get("thrus") or [])
         by_provider.append(
             {
                 "provider": pid,
@@ -1691,6 +1913,11 @@ def aggregate_dates_ranks(dates: List[str]) -> Dict[str, Any]:
                 "avg_duration_fmt": format_duration_ms(avg_dur),
                 "p50_duration_ms": percentile(durs, 50),
                 "p50_duration_fmt": format_duration_ms(percentile(durs, 50)),
+                "ttft_p50_ms": percentile(ttft_vals, 50),
+                "ttft_p50_fmt": format_duration_ms(percentile(ttft_vals, 50)),
+                "speed_p50": percentile_f(speed_vals, 50),
+                "speed_n": len(speed_vals),
+                "thru_p50": percentile_f(thru_vals, 50),
                 "models": models,
                 "top_sessions": top_sess[:8],
             }
@@ -1715,6 +1942,9 @@ def get_days_hourly(dates: List[str]) -> Dict[str, Any]:
     hour_models: List[Dict[str, Dict[str, int]]] = [defaultdict(new_mstat) for _ in range(24)]
     day_model_tot: Dict[str, Dict[str, int]] = defaultdict(new_mstat)
     total = turns_n = t_in = t_out = t_cr = t_cw = 0
+    day_ttft: List[int] = []
+    day_speed: List[float] = []
+    day_thru: List[float] = []
 
     for ds in dates[:32]:  # 防过多
         try:
@@ -1727,20 +1957,27 @@ def get_days_hourly(dates: List[str]) -> Dict[str, Any]:
         try:
             c = conn.cursor()
             c.execute(
-                "SELECT data, time_created FROM message WHERE time_created >= ? AND time_created < ?",
+                "SELECT id, data, time_created FROM message WHERE time_created >= ? AND time_created < ?",
                 (start, end),
             )
-            for raw, tcreated in c.fetchall():
-                parsed = parse_tokens(raw)
+            for r in c.fetchall():
+                parsed = parse_tokens(r["data"])
                 if not parsed:
                     continue
-                tc = parsed["msg_time"] or int(tcreated or 0)
+                tc = parsed["msg_time"] or int(r["time_created"] or 0)
                 if tc < start or tc >= end:
                     continue
+                attach_speed(r["id"], parsed)
                 it = {
                     "time": tc,
                     **parsed,
                 }
+                if it.get("ttft", 0) > 0:
+                    day_ttft.append(it["ttft"])
+                if it.get("speed", 0) > 0:
+                    day_speed.append(it["speed"])
+                if it.get("thru", 0) > 0:
+                    day_thru.append(it["thru"])
                 h = datetime.fromtimestamp(tc / 1000).hour
                 hour_tokens[h] += it["total"]
                 hour_turns[h] += 1
@@ -1805,6 +2042,11 @@ def get_days_hourly(dates: List[str]) -> Dict[str, Any]:
         "cache_hit": cache_hit_rate(t_cr, t_cw, t_in),
         "avg": round(total / turns_n) if turns_n else 0,
         "avg_fmt": format_token_lx(total / turns_n) if turns_n else "0",
+        "ttft_p50_ms": percentile(sorted(day_ttft), 50),
+        "ttft_p50_fmt": format_duration_ms(percentile(sorted(day_ttft), 50)),
+        "speed_p50": percentile_f(sorted(day_speed), 50),
+        "speed_p50_fmt": format_speed(percentile_f(sorted(day_speed), 50)),
+        "thru_p50": percentile_f(sorted(day_thru), 50),
         "models": [
             pack_mstat(mid, st, total)
             for mid, st in sorted(day_model_tot.items(), key=lambda x: -x[1]["tokens"])[:8]
