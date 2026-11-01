@@ -446,21 +446,24 @@
       <div class="set-card">
         <div class="set-card-head">
           <h3 class="set-card-title">成本估算</h3>
-          <p class="set-card-sub">按 API 单价折算费用，改动即时生效（元/百万 tokens）</p>
+          <p class="set-card-sub">元/百万 tokens · 按模型 ID 单独定价，未配置的模型用默认单价，改动即时生效</p>
         </div>
-        <div class="settings-fields">
-          <label class="field">
-            <span class="field-label">输入单价</span>
-            <input type="number" id="price-input" min="0" step="0.001" placeholder="3" />
-          </label>
-          <label class="field">
-            <span class="field-label">输出单价（含推理）</span>
-            <input type="number" id="price-output" min="0" step="0.001" placeholder="6" />
-          </label>
-          <label class="field">
-            <span class="field-label">缓存命中单价</span>
-            <input type="number" id="price-cache" min="0" step="0.001" placeholder="0.025" />
-          </label>
+        <datalist id="model-id-list"></datalist>
+        <div class="price-table">
+          <div class="price-row price-head">
+            <span>模型 ID</span><span>输入</span><span>输出(含推理)</span><span>缓存命中</span><span></span>
+          </div>
+          <div class="price-row">
+            <span class="price-name">默认单价</span>
+            <input class="price-in" type="number" id="price-default-in" min="0" step="0.001" placeholder="3" />
+            <input class="price-out" type="number" id="price-default-out" min="0" step="0.001" placeholder="6" />
+            <input class="price-cache" type="number" id="price-default-cache" min="0" step="0.001" placeholder="0.025" />
+            <span></span>
+          </div>
+          <div id="price-model-rows"></div>
+        </div>
+        <div class="price-actions">
+          <button type="button" class="btn ghost" id="price-add">+ 添加模型单价</button>
         </div>
       </div>
 
@@ -509,7 +512,7 @@
           <li>不同入口的模型 ID 会按数据源原样并列展示，不自动合并。</li>
           <li>总消耗 = input + output + reasoning + cache.read + cache.write（存在 <code>tokens.total</code> 时优先使用）。</li>
           <li>各处「出」= output + reasoning（推理 token 计入输出，对齐官方控制台口径）；「Token 构成」图仍按 输出 / 推理 分段展示。</li>
-          <li>费用估算 = 输入×单价 + (输出+推理)×单价 + 缓存命中×单价 + 缓存写入×输入单价；单价可在设置中配置（默认 3 / 6 / 0.025 元/百万 tokens），仅供参考。</li>
+          <li>费用估算 = 输入×单价 + (输出+推理)×单价 + 缓存命中×单价 + 缓存写入×输入单价；单价按模型 ID 在设置中单独配置，未配置的模型用默认单价（3 / 6 / 0.025 元/百万 tokens），仅供参考。</li>
           <li>首 token 时间 = 消息创建到首个流式分片的间隔；生成速度 = (output+reasoning) ÷ 分片流式时长（剔除时间戳失真样本）；吞吐 = (output+reasoning) ÷ 全程耗时，含排队与工具执行，偏保守。</li>
         </ul>
       </div>

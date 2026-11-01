@@ -39,17 +39,24 @@
   }
 
   function readCostPrices() {
-    // 单价：元/百万 tokens
+    // 单价：元/百万 tokens；按模型 ID 单独定价，未配置的模型走默认单价
     const def = { in: 3, out: 6, cache: 0.025 };
+    const num = (v, d) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : d);
+    const norm = (p) => ({ in: num(p && p.in, def.in), out: num(p && p.out, def.out), cache: num(p && p.cache, def.cache) });
     try {
-      const raw = localStorage.getItem("mimo-ts-cost-prices");
-      if (!raw) return def;
-      const p = JSON.parse(raw);
-      const num = (v, d) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : d);
-      return { in: num(p.in, def.in), out: num(p.out, def.out), cache: num(p.cache, def.cache) };
-    } catch (_) {
-      return def;
-    }
+      const raw = localStorage.getItem("mimo-ts-cost-prices-v2");
+      if (raw) {
+        const p = JSON.parse(raw) || {};
+        const models = {};
+        Object.entries(p.models || {}).forEach(([id, v]) => {
+          if (id) models[id] = norm(v);
+        });
+        return { default: norm(p.default), models };
+      }
+      const old = localStorage.getItem("mimo-ts-cost-prices");
+      if (old) return { default: norm(JSON.parse(old)), models: {} };
+    } catch (_) {}
+    return { default: { ...def }, models: {} };
   }
 
   function persistDaySelection() {
@@ -433,9 +440,10 @@
     set("#kpi-total", t.fmt || formatTok(t.tokens));
     const totalMeta = $("#kpi-total-meta");
     if (totalMeta) {
-      const cost = calcCost(t);
+      const models = data.by_model || [];
+      const cost = anyPricesSet() && models.length ? sumCost(models.map((m) => calcCost(m, m.model))) : null;
       totalMeta.innerHTML = `${exact(t.tokens)} tokens · 日均 ${t.avg_daily_fmt}${
-        cost ? ` · ≈ ${fmtCost(cost.total)} 元` : ""
+        cost ? ` · <span title="按各模型单价折算，未配置的模型用默认单价">≈ ${fmtCost(cost.total)} 元</span>` : ""
       }${trend ? " " + trendBadge(trend.tokens_delta_pct, trend.label) : ""}`;
     }
     set("#kpi-turns", exact(t.turns));
@@ -1210,18 +1218,49 @@
     return formatTok((Number(output) || 0) + (Number(reasoning) || 0));
   }
 
-  // 费用估算：单价为元/百万 tokens；缓存写入按输入单价计
-  function calcCost(d) {
-    const p = state.costPrices || {};
+  // 费用估算：单价为元/百万 tokens，按模型 ID 取价；缓存写入按输入单价计
+  function priceFor(modelId) {
+    const cp = state.costPrices || {};
+    return (cp.models && cp.models[modelId]) || cp.default || { in: 3, out: 6, cache: 0.025 };
+  }
+
+  function costFromBuckets(input, outGen, cacheRead, cacheWrite, modelId) {
+    const p = priceFor(modelId);
     const pin = Number(p.in) || 0;
     const pout = Number(p.out) || 0;
     const pcache = Number(p.cache) || 0;
-    if (pin <= 0 && pout <= 0 && pcache <= 0) return null;
-    const cIn = ((Number(d.input) || 0) / 1e6) * pin;
-    const cOut = (((Number(d.output) || 0) + (Number(d.reasoning) || 0)) / 1e6) * pout;
-    const cCache = ((Number(d.cache_read) || 0) / 1e6) * pcache;
-    const cCw = ((Number(d.cache_write) || 0) / 1e6) * pin;
+    const cIn = ((Number(input) || 0) / 1e6) * pin;
+    const cOut = ((Number(outGen) || 0) / 1e6) * pout;
+    const cCache = ((Number(cacheRead) || 0) / 1e6) * pcache;
+    const cCw = ((Number(cacheWrite) || 0) / 1e6) * pin;
     return { total: cIn + cOut + cCache + cCw, in: cIn, out: cOut, cache: cCache };
+  }
+
+  // by_model / totals 口径：output 不含 reasoning
+  function calcCost(d, modelId) {
+    return costFromBuckets(d.input, (Number(d.output) || 0) + (Number(d.reasoning) || 0), d.cache_read, d.cache_write, modelId);
+  }
+
+  // pack_mstat 口径：output 已含 reasoning
+  function calcCostPacked(m) {
+    return costFromBuckets(m.input, m.output, m.cache_read, m.cache_write, m.model);
+  }
+
+  function anyPricesSet() {
+    const cp = state.costPrices || {};
+    const all = [cp.default].concat(Object.values(cp.models || {}));
+    return all.some((p) => p && ((Number(p.in) || 0) > 0 || (Number(p.out) || 0) > 0 || (Number(p.cache) || 0) > 0));
+  }
+
+  function sumCost(list) {
+    const s = { total: 0, in: 0, out: 0, cache: 0 };
+    list.forEach((c) => {
+      s.total += c.total;
+      s.in += c.in;
+      s.out += c.out;
+      s.cache += c.cache;
+    });
+    return s;
   }
 
   function fmtCost(v) {
@@ -1229,10 +1268,32 @@
     return n >= 1 ? n.toFixed(2) : n.toFixed(3);
   }
 
+  function priceSource(modelId) {
+    return (state.costPrices.models || {})[modelId] ? modelId : "默认单价";
+  }
+
   function costRowHtml(d) {
-    const c = calcCost(d);
-    if (!c) return "";
-    return `<div class="mini-row"><span class="n">费用估算</span><span class="v" title="输入 ${c.in.toFixed(2)} 元 + 输出 ${c.out.toFixed(2)} 元 + 缓存命中 ${c.cache.toFixed(2)} 元（单价 元/百万 tokens；缓存写入按输入价）">≈ ${fmtCost(c.total)} 元</span></div>`;
+    if (!anyPricesSet()) return "";
+    const c = calcCost(d, d.model);
+    const p = priceFor(d.model);
+    const tip = `输入 ${c.in.toFixed(2)} + 输出 ${c.out.toFixed(2)} + 缓存命中 ${c.cache.toFixed(2)} 元（${priceSource(d.model)}：${p.in}/${p.out}/${p.cache} 元/百万 tokens；缓存写入按输入价）`;
+    return `<div class="mini-row"><span class="n">费用估算</span><span class="v" title="${escapeHtml(tip)}">≈ ${fmtCost(c.total)} 元</span></div>`;
+  }
+
+  function providerCostRowHtml(p) {
+    if (!anyPricesSet()) return "";
+    const parts = (p.models || []).map((m) => ({ model: m.model, c: calcCostPacked(m) }));
+    if (!parts.length) return "";
+    const total = sumCost(parts.map((x) => x.c));
+    let tip;
+    if (parts.length === 1) {
+      const x = parts[0];
+      const pr = priceFor(x.model);
+      tip = `输入 ${x.c.in.toFixed(2)} + 输出 ${x.c.out.toFixed(2)} + 缓存命中 ${x.c.cache.toFixed(2)} 元（${priceSource(x.model)}：${pr.in}/${pr.out}/${pr.cache} 元/百万 tokens）`;
+    } else {
+      tip = parts.map((x) => `${x.model} ${fmtCost(x.c.total)} 元`).join(" · ") + "（按各模型单价折算）";
+    }
+    return `<div class="mini-row"><span class="n">费用估算</span><span class="v" title="${escapeHtml(tip)}">≈ ${fmtCost(total.total)} 元</span></div>`;
   }
 
   function sortRankItems(list, mode, tokensKey = "tokens") {
@@ -1447,7 +1508,7 @@
           <div class="mini-row"><span class="n">响应 p50 / 均值</span><span class="v">${p.p50_duration_fmt || "—"} / ${p.avg_duration_fmt || "—"}</span></div>
           <div class="mini-row"><span class="n">首 token</span><span class="v">${p.ttft_p50_fmt || "—"}</span></div>
           <div class="mini-row"><span class="n">生成速度</span><span class="v"${p.speed_n ? ` title="可信样本 ${p.speed_n} 条"` : ""}>${fmtSpeed(p.speed_p50)}</span></div>
-          ${costRowHtml(p)}
+          ${providerCostRowHtml(p)}
           <div class="mini-row"><span class="n">会话</span><span class="v">${p.sessions || 0}</span></div>
           <div class="mini-row"><span class="n">最近</span><span class="v">${escapeHtml(p.last_label || "—")}</span></div>
         </div>
@@ -2011,12 +2072,36 @@
     if (shift) shift.checked = state.shiftMulti;
     const follow = $("#set-follow-system");
     if (follow) follow.checked = state.followSystem;
-    const pin = $("#price-input");
-    if (pin) pin.value = String(state.costPrices.in);
-    const pout = $("#price-output");
-    if (pout) pout.value = String(state.costPrices.out);
-    const pcache = $("#price-cache");
-    if (pcache) pcache.value = String(state.costPrices.cache);
+    const pin = $("#price-default-in");
+    if (pin) pin.value = String(state.costPrices.default.in);
+    const pout = $("#price-default-out");
+    if (pout) pout.value = String(state.costPrices.default.out);
+    const pcache = $("#price-default-cache");
+    if (pcache) pcache.value = String(state.costPrices.default.cache);
+    renderPriceRows();
+  }
+
+  function renderPriceRows() {
+    const wrap = $("#price-model-rows");
+    if (!wrap) return;
+    const dl = $("#model-id-list");
+    if (dl) {
+      const known = (state.data?.by_model || []).map((m) => m.model);
+      dl.innerHTML = known.map((n) => `<option value="${escapeHtml(n)}"></option>`).join("");
+    }
+    const models = state.costPrices.models || {};
+    wrap.innerHTML = Object.entries(models)
+      .map(
+        ([id, p]) => `
+        <div class="price-row">
+          <input class="price-model-id" list="model-id-list" value="${escapeHtml(id)}" placeholder="模型 ID" />
+          <input class="price-in" type="number" min="0" step="0.001" value="${p.in}" />
+          <input class="price-out" type="number" min="0" step="0.001" value="${p.out}" />
+          <input class="price-cache" type="number" min="0" step="0.001" value="${p.cache}" />
+          <button type="button" class="btn icon price-remove" aria-label="删除该模型单价">×</button>
+        </div>`
+      )
+      .join("");
   }
 
   function toggleAutoRefresh() {
@@ -2128,22 +2213,58 @@
       setFollowSystem(e.target.checked);
     });
     const saveCostPrices = () => {
-      const val = (id) => {
-        const el = $(id);
-        const n = Number(el?.value);
-        return Number.isFinite(n) && n >= 0 ? n : 0;
+      const num = (el, d) => {
+        const n = Number(el && el.value);
+        return Number.isFinite(n) && n >= 0 ? n : d;
       };
-      state.costPrices = { in: val("#price-input"), out: val("#price-output"), cache: val("#price-cache") };
+      const def = {
+        in: num($("#price-default-in"), 0),
+        out: num($("#price-default-out"), 0),
+        cache: num($("#price-default-cache"), 0),
+      };
+      const models = {};
+      $$("#price-model-rows .price-row").forEach((row) => {
+        const id = (row.querySelector(".price-model-id")?.value || "").trim();
+        if (!id) return;
+        models[id] = {
+          in: num(row.querySelector(".price-in"), 0),
+          out: num(row.querySelector(".price-out"), 0),
+          cache: num(row.querySelector(".price-cache"), 0),
+        };
+      });
+      state.costPrices = { default: def, models };
       try {
-        localStorage.setItem("mimo-ts-cost-prices", JSON.stringify(state.costPrices));
+        localStorage.setItem("mimo-ts-cost-prices-v2", JSON.stringify(state.costPrices));
       } catch (_) {}
       if (state.data) renderKPI(state.data);
       renderModels(currentRankModels());
       renderProjects(currentRankProjects());
       renderProviders(currentRankProviders());
     };
-    ["#price-input", "#price-output", "#price-cache"].forEach((sel) => {
+    ["#price-default-in", "#price-default-out", "#price-default-cache"].forEach((sel) => {
       $(sel)?.addEventListener("change", saveCostPrices);
+    });
+    $("#price-model-rows")?.addEventListener("change", saveCostPrices);
+    $("#price-model-rows")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".price-remove");
+      if (!btn) return;
+      btn.closest(".price-row")?.remove();
+      saveCostPrices();
+    });
+    $("#price-add")?.addEventListener("click", () => {
+      const wrap = $("#price-model-rows");
+      if (!wrap) return;
+      const def = state.costPrices.default || { in: 3, out: 6, cache: 0.025 };
+      const div = document.createElement("div");
+      div.className = "price-row";
+      div.innerHTML = `
+        <input class="price-model-id" list="model-id-list" placeholder="模型 ID" />
+        <input class="price-in" type="number" min="0" step="0.001" value="${def.in}" />
+        <input class="price-out" type="number" min="0" step="0.001" value="${def.out}" />
+        <input class="price-cache" type="number" min="0" step="0.001" value="${def.cache}" />
+        <button type="button" class="btn icon price-remove" aria-label="删除该模型单价">×</button>`;
+      wrap.appendChild(div);
+      div.querySelector(".price-model-id")?.focus();
     });
     syncSettingsControls();
     setRefreshInterval(state.refreshSec); // 同步页脚/标题文案
