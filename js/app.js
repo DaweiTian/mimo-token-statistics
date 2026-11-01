@@ -38,6 +38,20 @@
     return localStorage.getItem("mimo-ts-follow-system") !== "0";
   }
 
+  function readCostPrices() {
+    // 单价：元/百万 tokens
+    const def = { in: 3, out: 6, cache: 0.025 };
+    try {
+      const raw = localStorage.getItem("mimo-ts-cost-prices");
+      if (!raw) return def;
+      const p = JSON.parse(raw);
+      const num = (v, d) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : d);
+      return { in: num(p.in, def.in), out: num(p.out, def.out), cache: num(p.cache, def.cache) };
+    } catch (_) {
+      return def;
+    }
+  }
+
   function persistDaySelection() {
     if (state.selectedDayDates.length) {
       sessionStorage.setItem("mimo-ts-days", state.selectedDayDates.join(","));
@@ -62,6 +76,7 @@
     refreshSec: readRefreshSec(),
     shiftMulti: readShiftMulti(),
     followSystem: readFollowSystem(),
+    costPrices: readCostPrices(),
     timer: null,
     search: "",
     sort: localStorage.getItem("mimo-ts-sort") || "last",
@@ -418,9 +433,10 @@
     set("#kpi-total", t.fmt || formatTok(t.tokens));
     const totalMeta = $("#kpi-total-meta");
     if (totalMeta) {
+      const cost = calcCost(t);
       totalMeta.innerHTML = `${exact(t.tokens)} tokens · 日均 ${t.avg_daily_fmt}${
-        trend ? " " + trendBadge(trend.tokens_delta_pct, trend.label) : ""
-      }`;
+        cost ? ` · ≈ ${fmtCost(cost.total)} 元` : ""
+      }${trend ? " " + trendBadge(trend.tokens_delta_pct, trend.label) : ""}`;
     }
     set("#kpi-turns", exact(t.turns));
     const turnsMeta = $("#kpi-turns-meta");
@@ -1194,6 +1210,31 @@
     return formatTok((Number(output) || 0) + (Number(reasoning) || 0));
   }
 
+  // 费用估算：单价为元/百万 tokens；缓存写入按输入单价计
+  function calcCost(d) {
+    const p = state.costPrices || {};
+    const pin = Number(p.in) || 0;
+    const pout = Number(p.out) || 0;
+    const pcache = Number(p.cache) || 0;
+    if (pin <= 0 && pout <= 0 && pcache <= 0) return null;
+    const cIn = ((Number(d.input) || 0) / 1e6) * pin;
+    const cOut = (((Number(d.output) || 0) + (Number(d.reasoning) || 0)) / 1e6) * pout;
+    const cCache = ((Number(d.cache_read) || 0) / 1e6) * pcache;
+    const cCw = ((Number(d.cache_write) || 0) / 1e6) * pin;
+    return { total: cIn + cOut + cCache + cCw, in: cIn, out: cOut, cache: cCache };
+  }
+
+  function fmtCost(v) {
+    const n = Number(v) || 0;
+    return n >= 1 ? n.toFixed(2) : n.toFixed(3);
+  }
+
+  function costRowHtml(d) {
+    const c = calcCost(d);
+    if (!c) return "";
+    return `<div class="mini-row"><span class="n">费用估算</span><span class="v" title="输入 ${c.in.toFixed(2)} 元 + 输出 ${c.out.toFixed(2)} 元 + 缓存命中 ${c.cache.toFixed(2)} 元（单价 元/百万 tokens；缓存写入按输入价）">≈ ${fmtCost(c.total)} 元</span></div>`;
+  }
+
   function sortRankItems(list, mode, tokensKey = "tokens") {
     const arr = list.slice();
     const num = (x, k) => Number(x?.[k]) || 0;
@@ -1273,6 +1314,7 @@
           <div class="mini-row"><span class="n">平均响应</span><span class="v">${m.avg_duration_fmt || "—"}</span></div>
           <div class="mini-row"><span class="n">首 token</span><span class="v">${m.ttft_p50_fmt || "—"}</span></div>
           <div class="mini-row"><span class="n">生成速度</span><span class="v"${m.speed_n ? ` title="可信样本 ${m.speed_n} 条"` : ""}>${fmtSpeed(m.speed_p50)}</span></div>
+          ${costRowHtml(m)}
         </div>
         <div class="rank-detail-title">主要会话</div>
         <div class="rank-detail-list">
@@ -1405,6 +1447,7 @@
           <div class="mini-row"><span class="n">响应 p50 / 均值</span><span class="v">${p.p50_duration_fmt || "—"} / ${p.avg_duration_fmt || "—"}</span></div>
           <div class="mini-row"><span class="n">首 token</span><span class="v">${p.ttft_p50_fmt || "—"}</span></div>
           <div class="mini-row"><span class="n">生成速度</span><span class="v"${p.speed_n ? ` title="可信样本 ${p.speed_n} 条"` : ""}>${fmtSpeed(p.speed_p50)}</span></div>
+          ${costRowHtml(p)}
           <div class="mini-row"><span class="n">会话</span><span class="v">${p.sessions || 0}</span></div>
           <div class="mini-row"><span class="n">最近</span><span class="v">${escapeHtml(p.last_label || "—")}</span></div>
         </div>
@@ -1968,6 +2011,12 @@
     if (shift) shift.checked = state.shiftMulti;
     const follow = $("#set-follow-system");
     if (follow) follow.checked = state.followSystem;
+    const pin = $("#price-input");
+    if (pin) pin.value = String(state.costPrices.in);
+    const pout = $("#price-output");
+    if (pout) pout.value = String(state.costPrices.out);
+    const pcache = $("#price-cache");
+    if (pcache) pcache.value = String(state.costPrices.cache);
   }
 
   function toggleAutoRefresh() {
@@ -2077,6 +2126,24 @@
     });
     $("#set-follow-system")?.addEventListener("change", (e) => {
       setFollowSystem(e.target.checked);
+    });
+    const saveCostPrices = () => {
+      const val = (id) => {
+        const el = $(id);
+        const n = Number(el?.value);
+        return Number.isFinite(n) && n >= 0 ? n : 0;
+      };
+      state.costPrices = { in: val("#price-input"), out: val("#price-output"), cache: val("#price-cache") };
+      try {
+        localStorage.setItem("mimo-ts-cost-prices", JSON.stringify(state.costPrices));
+      } catch (_) {}
+      if (state.data) renderKPI(state.data);
+      renderModels(currentRankModels());
+      renderProjects(currentRankProjects());
+      renderProviders(currentRankProviders());
+    };
+    ["#price-input", "#price-output", "#price-cache"].forEach((sel) => {
+      $(sel)?.addEventListener("change", saveCostPrices);
     });
     syncSettingsControls();
     setRefreshInterval(state.refreshSec); // 同步页脚/标题文案
