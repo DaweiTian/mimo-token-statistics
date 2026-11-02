@@ -38,25 +38,37 @@
     return localStorage.getItem("mimo-ts-follow-system") !== "0";
   }
 
-  function readCostPrices() {
+  function normalizeCostPrices(raw) {
     // 单价：元/百万 tokens；按模型 ID 单独定价，未配置的模型走默认单价
     const def = { in: 3, out: 6, cache: 0.025 };
     const num = (v, d) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : d);
     const norm = (p) => ({ in: num(p && p.in, def.in), out: num(p && p.out, def.out), cache: num(p && p.cache, def.cache) });
+    const p = raw || {};
+    const models = {};
+    Object.entries(p.models || {}).forEach(([id, v]) => {
+      if (id) models[id] = norm(v);
+    });
+    return { default: norm(p.default), models };
+  }
+
+  function readCostPrices() {
     try {
       const raw = localStorage.getItem("mimo-ts-cost-prices-v2");
-      if (raw) {
-        const p = JSON.parse(raw) || {};
-        const models = {};
-        Object.entries(p.models || {}).forEach(([id, v]) => {
-          if (id) models[id] = norm(v);
-        });
-        return { default: norm(p.default), models };
-      }
+      if (raw) return normalizeCostPrices(JSON.parse(raw));
       const old = localStorage.getItem("mimo-ts-cost-prices");
-      if (old) return { default: norm(JSON.parse(old)), models: {} };
+      if (old) return normalizeCostPrices({ default: JSON.parse(old) });
     } catch (_) {}
-    return { default: { ...def }, models: {} };
+    return normalizeCostPrices(null);
+  }
+
+  function readFilterList(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter((x) => typeof x === "string" && x) : [];
+    } catch (_) {
+      return [];
+    }
   }
 
   function persistDaySelection() {
@@ -89,6 +101,8 @@
     sort: localStorage.getItem("mimo-ts-sort") || "last",
     modelFilter: "",
     projectFilter: "",
+    filterProviders: readFilterList("mimo-ts-filter-providers"),
+    filterModels: readFilterList("mimo-ts-filter-models"),
     sessionLimit: Number(localStorage.getItem("mimo-ts-limit") || 5),
     modelLimit: Number(localStorage.getItem("mimo-ts-model-limit") || 5),
     projectLimit: Number(localStorage.getItem("mimo-ts-project-limit") || 5),
@@ -269,11 +283,19 @@
     return res.json();
   }
 
+  // 全局过滤查询串（provider / model 多选），附加到所有统计接口
+  function filterQuery() {
+    const parts = [];
+    if (state.filterProviders.length) parts.push(`providers=${encodeURIComponent(state.filterProviders.join(","))}`);
+    if (state.filterModels.length) parts.push(`models=${encodeURIComponent(state.filterModels.join(","))}`);
+    return parts.length ? "&" + parts.join("&") : "";
+  }
+
   async function loadOverview() {
     const btn = $("#btn-refresh");
     if (btn) btn.disabled = true;
     try {
-      const data = await fetchJSON(`/api/overview?range=${encodeURIComponent(state.range)}`);
+      const data = await fetchJSON(`/api/overview?range=${encodeURIComponent(state.range)}${filterQuery()}`);
       state.data = data;
       if (data.ok) {
         state.sessions = data.by_session || [];
@@ -292,15 +314,16 @@
   // 预取其它时间范围，减少点击后的等待
   async function prefetchRanges() {
     // 先预热最重的 all，再其它轻量范围
+    const fq = filterQuery();
     if (state.range !== "all") {
       try {
-        await fetch(`/api/overview?range=all`, { cache: "no-store", credentials: "same-origin" });
+        await fetch(`/api/overview?range=all${fq}`, { cache: "no-store", credentials: "same-origin" });
       } catch (_) {}
     }
     const light = ["7", "14", "30", "today", "90"].filter((r) => r !== state.range);
     for (const r of light) {
       try {
-        await fetch(`/api/overview?range=${r}`, { cache: "no-store", credentials: "same-origin" });
+        await fetch(`/api/overview?range=${r}${fq}`, { cache: "no-store", credentials: "same-origin" });
       } catch (_) {}
     }
   }
@@ -313,6 +336,158 @@
         dbEl.textContent = `DB ${exact(h.messages)} 条消息 · ${exact(h.sessions)} 个会话`;
       }
     } catch (_) {}
+  }
+
+  // ── 服务端设置（成本单价持久化） ─────────────────────────
+  async function loadServerSettings() {
+    try {
+      const d = await fetchJSON("/api/settings");
+      const s = (d && d.settings) || {};
+      if (s.costPrices) {
+        state.costPrices = normalizeCostPrices(s.costPrices);
+        try {
+          localStorage.setItem("mimo-ts-cost-prices-v2", JSON.stringify(state.costPrices));
+        } catch (_) {}
+      } else if (localStorage.getItem("mimo-ts-cost-prices-v2") || localStorage.getItem("mimo-ts-cost-prices")) {
+        // 本地已有旧数据 → 迁移到服务端
+        postServerSettings();
+      }
+      if (state.data) {
+        renderKPI(state.data);
+        renderModels(currentRankModels());
+        renderProjects(currentRankProjects());
+        renderProviders(currentRankProviders());
+      }
+      syncSettingsControls();
+    } catch (_) {}
+  }
+
+  function postServerSettings() {
+    fetch("/api/settings", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ costPrices: state.costPrices }),
+    }).catch(() => {});
+  }
+
+  // ── 全局过滤（Provider / 模型 多选） ─────────────────────
+  function populateFilters(data) {
+    const opts = (data && data.filter_options) || {};
+    renderFilterList("provider", opts.providers || []);
+    renderFilterList("model", opts.models || []);
+    updateFilterButtons();
+  }
+
+  function renderFilterList(kind, options) {
+    const list = $(`#ms-${kind}-list`);
+    if (!list) return;
+    const selSet = new Set(kind === "provider" ? state.filterProviders : state.filterModels);
+    list.innerHTML =
+      options
+        .map(
+          (name) => `
+        <label class="ms-item">
+          <input type="checkbox" value="${escapeHtml(name)}" ${selSet.has(name) ? "checked" : ""} />
+          <span title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+        </label>`
+        )
+        .join("") || `<div class="ms-empty">暂无选项</div>`;
+  }
+
+  function updateFilterButtons() {
+    [
+      ["provider", state.filterProviders],
+      ["model", state.filterModels],
+    ].forEach(([kind, sel]) => {
+      const btn = $(`#ms-${kind}-btn`);
+      if (!btn) return;
+      btn.classList.toggle("active", sel.length > 0);
+      const countEl = btn.querySelector(".ms-count");
+      if (countEl) {
+        countEl.textContent = sel.length ? `${sel.length} 项` : "";
+        countEl.hidden = !sel.length;
+      }
+    });
+    const reset = $("#btn-filter-clear");
+    if (reset) reset.hidden = !(state.filterProviders.length || state.filterModels.length);
+  }
+
+  function persistFilters() {
+    try {
+      localStorage.setItem("mimo-ts-filter-providers", JSON.stringify(state.filterProviders));
+      localStorage.setItem("mimo-ts-filter-models", JSON.stringify(state.filterModels));
+    } catch (_) {}
+  }
+
+  const reloadWithFilters = debounce(() => {
+    loadOverview().finally(() => {
+      if (state.selectedDayDates.length) applyDaySelection();
+    });
+  }, 250);
+
+  function closeFilterPops() {
+    $$(".ms-pop").forEach((p) => (p.hidden = true));
+  }
+
+  function bindFilterEvents() {
+    $$(".ms").forEach((wrap) => {
+      const kind = wrap.id === "ms-provider" ? "provider" : "model";
+      const btn = wrap.querySelector(".ms-btn");
+      const pop = wrap.querySelector(".ms-pop");
+      btn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const willOpen = pop.hidden;
+        closeFilterPops();
+        pop.hidden = !willOpen;
+      });
+      pop?.addEventListener("click", (e) => e.stopPropagation());
+      pop?.addEventListener("change", (e) => {
+        const box = e.target.closest('input[type="checkbox"]');
+        if (!box) return;
+        const key = kind === "provider" ? "filterProviders" : "filterModels";
+        const set = new Set(state[key]);
+        if (box.checked) set.add(box.value);
+        else set.delete(box.value);
+        state[key] = [...set];
+        persistFilters();
+        updateFilterButtons();
+        reloadWithFilters();
+      });
+      pop?.querySelector("[data-act='all']")?.addEventListener("click", () => {
+        const key = kind === "provider" ? "filterProviders" : "filterModels";
+        state[key] = [...wrap.querySelectorAll(".ms-item input")].map((x) => x.value);
+        wrap.querySelectorAll(".ms-item input").forEach((x) => (x.checked = true));
+        persistFilters();
+        updateFilterButtons();
+        reloadWithFilters();
+      });
+      pop?.querySelector("[data-act='none']")?.addEventListener("click", () => {
+        const key = kind === "provider" ? "filterProviders" : "filterModels";
+        state[key] = [];
+        wrap.querySelectorAll(".ms-item input").forEach((x) => (x.checked = false));
+        persistFilters();
+        updateFilterButtons();
+        reloadWithFilters();
+      });
+      const search = pop?.querySelector(".ms-search input");
+      search?.addEventListener("input", () => {
+        const q = search.value.trim().toLowerCase();
+        wrap.querySelectorAll(".ms-item").forEach((row) => {
+          row.hidden = q ? !row.textContent.toLowerCase().includes(q) : false;
+        });
+      });
+    });
+    document.addEventListener("click", closeFilterPops);
+    $("#btn-filter-clear")?.addEventListener("click", () => {
+      state.filterProviders = [];
+      state.filterModels = [];
+      persistFilters();
+      $$(".ms-item input").forEach((x) => (x.checked = false));
+      updateFilterButtons();
+      reloadWithFilters();
+    });
+    updateFilterButtons();
   }
 
   function showBanner(msg, isError = false) {
@@ -379,6 +554,7 @@
 
   // ── render root ───────────────────────────────────────────
   function renderAll(data) {
+    populateFilters(data);
     renderKPI(data);
     renderDailyChart(data);
     renderComposition(data);
@@ -761,7 +937,7 @@
     if (modelsEl) modelsEl.innerHTML = "";
     const reqId = ++state.hourlyReqId;
     try {
-      const d = await fetchJSON(`/api/days-hourly?dates=${encodeURIComponent(dates.join(","))}`);
+      const d = await fetchJSON(`/api/days-hourly?dates=${encodeURIComponent(dates.join(","))}${filterQuery()}`);
       if (reqId !== state.hourlyReqId || JSON.stringify(state.selectedDayDates) !== JSON.stringify(dates)) return;
       if (!d.ok) return;
       renderDayDetailPanel(
@@ -844,8 +1020,8 @@
     try {
       const url =
         dates.length === 1
-          ? `/api/day-hourly?date=${encodeURIComponent(dates[0])}`
-          : `/api/days-hourly?dates=${encodeURIComponent(dates.join(","))}`;
+          ? `/api/day-hourly?date=${encodeURIComponent(dates[0])}${filterQuery()}`
+          : `/api/days-hourly?dates=${encodeURIComponent(dates.join(","))}${filterQuery()}`;
       const d = await fetchJSON(url);
       if (reqId !== state.hourlyReqId || (state.selectedDayDates.join(",") || "") !== key) return;
       if (!d.ok) {
@@ -1814,7 +1990,7 @@
     if (turns) turns.innerHTML = `<div class="turn-item"><div class="t-model">加载中…</div></div>`;
 
     try {
-      const d = await fetchJSON(`/api/session?id=${encodeURIComponent(id)}`);
+      const d = await fetchJSON(`/api/session?id=${encodeURIComponent(id)}${filterQuery()}`);
       if (!d.ok) throw new Error(d.error || "加载失败");
       if (title) title.textContent = d.title || id;
       if (sub) sub.textContent = d.directory || id;
@@ -2151,7 +2327,7 @@
     });
 
     $("#btn-export")?.addEventListener("click", () => {
-      window.open(`/api/export.csv?range=${encodeURIComponent(state.range)}`, "_blank");
+      window.open(`/api/export.csv?range=${encodeURIComponent(state.range)}${filterQuery()}`, "_blank");
     });
 
     $("#btn-theme")?.addEventListener("click", toggleTheme);
@@ -2236,6 +2412,7 @@
       try {
         localStorage.setItem("mimo-ts-cost-prices-v2", JSON.stringify(state.costPrices));
       } catch (_) {}
+      postServerSettings();
       if (state.data) renderKPI(state.data);
       renderModels(currentRankModels());
       renderProjects(currentRankProjects());
@@ -2424,6 +2601,7 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        closeFilterPops();
         if ($("#settings-modal")?.classList.contains("open")) {
           closeSettings();
           return;
@@ -2455,6 +2633,7 @@
   function boot() {
     applyTheme();
     bindEvents();
+    bindFilterEvents();
     $$(".range-tab").forEach((b) => {
       const on = b.dataset.range === state.range;
       b.classList.toggle("active", on);
@@ -2475,8 +2654,10 @@
       const label = $("#live-label");
       if (label) label.textContent = "已暂停";
     }
-    loadOverview().finally(() => {
-      prefetchRanges();
+    loadServerSettings().finally(() => {
+      loadOverview().finally(() => {
+        prefetchRanges();
+      });
     });
     loadHealth();
     startAutoRefresh();

@@ -71,6 +71,45 @@
       </div>
     </header>
 
+    <div class="filter-bar" id="filter-bar">
+      <div class="ms" id="ms-provider">
+        <button type="button" class="ms-btn" id="ms-provider-btn" aria-haspopup="true" aria-expanded="false">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 5h18M6 12h12M10 19h4"/></svg>
+          <span>Provider</span>
+          <span class="ms-count" hidden></span>
+          <svg class="ms-caret" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <div class="ms-pop" id="ms-provider-pop" hidden>
+          <div class="ms-pop-title">按 Provider 过滤</div>
+          <div class="ms-search"><input type="text" placeholder="搜索 Provider…" aria-label="搜索 Provider" /></div>
+          <div class="ms-list" id="ms-provider-list"></div>
+          <div class="ms-foot">
+            <button type="button" class="ms-act" data-act="all">全选</button>
+            <button type="button" class="ms-act" data-act="none">清空</button>
+          </div>
+        </div>
+      </div>
+      <div class="ms" id="ms-model">
+        <button type="button" class="ms-btn" id="ms-model-btn" aria-haspopup="true" aria-expanded="false">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>
+          <span>模型</span>
+          <span class="ms-count" hidden></span>
+          <svg class="ms-caret" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <div class="ms-pop" id="ms-model-pop" hidden>
+          <div class="ms-pop-title">按模型过滤</div>
+          <div class="ms-search"><input type="text" placeholder="搜索模型…" aria-label="搜索模型" /></div>
+          <div class="ms-list" id="ms-model-list"></div>
+          <div class="ms-foot">
+            <button type="button" class="ms-act" data-act="all">全选</button>
+            <button type="button" class="ms-act" data-act="none">清空</button>
+          </div>
+        </div>
+      </div>
+      <button type="button" class="btn ghost btn-filter-clear" id="btn-filter-clear" hidden>清除筛选</button>
+      <div class="filter-hint">不选即全部；选中后全站数据按所选 Provider / 模型过滤</div>
+    </div>
+
     <main class="main">
       <div id="status-banner" class="banner" hidden></div>
 

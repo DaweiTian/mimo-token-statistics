@@ -151,6 +151,32 @@ def cache_clear() -> None:
         _CACHE.clear()
 
 
+# ── settings（服务端持久化，重启不丢） ──────────────────────────────────────
+
+SETTINGS_FILE = FRONTEND_ROOT / "settings.json"
+_SETTINGS_LOCK = threading.Lock()
+
+
+def load_settings() -> Dict[str, Any]:
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(patch: Dict[str, Any]) -> Dict[str, Any]:
+    with _SETTINGS_LOCK:
+        data = load_settings()
+        data.update(patch)
+        tmp = SETTINGS_FILE.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SETTINGS_FILE)
+        return data
+
+
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 def format_token_lx(val: float) -> str:
@@ -575,7 +601,43 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
     return items
 
 
-def collect_rows(range_key: str, min_days: int = 0) -> List[Dict[str, Any]]:
+def parse_filter(qs: Dict[str, str]) -> Tuple[Optional[set], Optional[set]]:
+    """解析 providers / models 过滤参数（逗号分隔）；空 = 不过滤。"""
+    prov = {x.strip() for x in (qs.get("providers") or "").split(",") if x.strip()}
+    mods = {x.strip() for x in (qs.get("models") or "").split(",") if x.strip()}
+    return (prov or None, mods or None)
+
+
+def item_match(it: Dict[str, Any], providers: Optional[set], models: Optional[set]) -> bool:
+    if providers and (it.get("provider") or "unknown") not in providers:
+        return False
+    if models and (it.get("model") or "unknown") not in models:
+        return False
+    return True
+
+
+def filter_sig(providers: Optional[set], models: Optional[set]) -> str:
+    if not providers and not models:
+        return ""
+    return "|" + json.dumps([sorted(providers or []), sorted(models or [])], ensure_ascii=False)
+
+
+def filter_options() -> Dict[str, List[str]]:
+    """全部可选 provider / model（不受过滤影响，供下拉选项）。"""
+    cache_key = "filteropts"
+    hit = cache_get(cache_key)
+    if hit is not None:
+        return hit
+    items = load_full_items()
+    res = {
+        "providers": sorted({(it.get("provider") or "unknown") for it in items}),
+        "models": sorted({(it.get("model") or "unknown") for it in items}),
+    }
+    cache_set(cache_key, res)
+    return res
+
+
+def collect_rows(range_key: str, min_days: int = 0, providers: Optional[set] = None, models: Optional[set] = None) -> List[Dict[str, Any]]:
     """读取范围内所有有效 assistant token 消耗。min_days 会放宽窗口（用于日历热力图）。"""
     days = range_days(range_key)
     now_ms = int(time.time() * 1000)
@@ -590,21 +652,22 @@ def collect_rows(range_key: str, min_days: int = 0) -> List[Dict[str, Any]]:
             since_ms = now_ms - effective * 86400 * 1000
 
     all_items = load_full_items()
-    if since_ms <= 0:
-        return all_items
-    return [it for it in all_items if it["time"] >= since_ms]
+    rows = all_items if since_ms <= 0 else [it for it in all_items if it["time"] >= since_ms]
+    if providers or models:
+        rows = [it for it in rows if item_match(it, providers, models)]
+    return rows
 
 
-def aggregate(range_key: str) -> Dict[str, Any]:
+def aggregate(range_key: str, providers: Optional[set] = None, models: Optional[set] = None) -> Dict[str, Any]:
     """主统计：KPI + 每日序列 + 模型/项目/会话/小时。"""
-    cache_key = f"agg:{range_key}"
+    cache_key = f"agg:{range_key}{filter_sig(providers, models)}"
     hit = cache_get(cache_key)
     if hit is not None:
         return hit
 
     # 热力图至少铺 26 周，观感接近 GitHub contribution graph
     HEATMAP_MIN_DAYS = 182
-    items_all = collect_rows(range_key, min_days=HEATMAP_MIN_DAYS)
+    items_all = collect_rows(range_key, min_days=HEATMAP_MIN_DAYS, providers=providers, models=models)
     days = range_days(range_key)
     now = datetime.now()
     today_str = now.strftime("%Y-%m-%d")
@@ -1267,6 +1330,7 @@ def aggregate(range_key: str) -> Dict[str, Any]:
         "ok": True,
         "range": range_key or "7",
         "range_label": range_label(range_key),
+        "filter_options": filter_options(),
         "generated_at": int(time.time() * 1000),
         "db_path": str(MIMO_DB_PATH),
         "db_exists": MIMO_DB_PATH.exists(),
@@ -1394,8 +1458,8 @@ def aggregate(range_key: str) -> Dict[str, Any]:
     return result
 
 
-def session_detail(session_id: str) -> Dict[str, Any]:
-    cache_key = f"sess:{session_id}"
+def session_detail(session_id: str, providers: Optional[set] = None, models: Optional[set] = None) -> Dict[str, Any]:
+    cache_key = f"sess:{session_id}{filter_sig(providers, models)}"
     hit = cache_get(cache_key)
     if hit is not None:
         return hit
@@ -1439,6 +1503,8 @@ def session_detail(session_id: str) -> Dict[str, Any]:
     for r in rows:
         parsed = parse_tokens(r["data"])
         if not parsed:
+            continue
+        if not item_match(parsed, providers, models):
             continue
         attach_speed(r["id"], parsed)
         tc = parsed["msg_time"] or int(r["time_created"] or 0)
@@ -1519,9 +1585,9 @@ def session_detail(session_id: str) -> Dict[str, Any]:
     return result
 
 
-def get_day_hourly(date_str: str) -> Dict[str, Any]:
+def get_day_hourly(date_str: str, providers: Optional[set] = None, models: Optional[set] = None) -> Dict[str, Any]:
     """某一天的 24 小时分模型用量（供点选日历后联动时段活跃）。"""
-    cache_key = f"dayh:{date_str}"
+    cache_key = f"dayh:{date_str}{filter_sig(providers, models)}"
     hit = cache_get(cache_key)
     if hit is not None:
         return hit
@@ -1543,6 +1609,8 @@ def get_day_hourly(date_str: str) -> Dict[str, Any]:
         for raw, tcreated in c.fetchall():
             parsed = parse_tokens(raw)
             if not parsed:
+                continue
+            if not item_match(parsed, providers, models):
                 continue
             tc = parsed["msg_time"] or int(tcreated or 0)
             if tc < start or tc >= end:
@@ -1648,13 +1716,17 @@ def get_day_hourly(date_str: str) -> Dict[str, Any]:
     return result
 
 
-def aggregate_dates_ranks(dates: List[str]) -> Dict[str, Any]:
+def aggregate_dates_ranks(dates: List[str], providers: Optional[set] = None, models: Optional[set] = None) -> Dict[str, Any]:
     """按选中日期聚合模型 / 项目 / 会话排行（热力图多选联动）。"""
     day_set = set(dates)
     if not day_set:
         return {"by_model": [], "by_provider": [], "by_project": [], "by_session": []}
 
-    items = [it for it in load_full_items() if day_key(it["time"]) in day_set]
+    items = [
+        it
+        for it in load_full_items()
+        if day_key(it["time"]) in day_set and item_match(it, providers, models)
+    ]
 
     model_agg: Dict[str, Dict[str, int]] = defaultdict(new_mstat)
     model_last: Dict[str, int] = {}
@@ -1934,10 +2006,10 @@ def aggregate_dates_ranks(dates: List[str]) -> Dict[str, Any]:
     return {"by_model": by_model, "by_provider": by_provider, "by_project": by_project, "by_session": by_session}
 
 
-def get_days_hourly(dates: List[str]) -> Dict[str, Any]:
+def get_days_hourly(dates: List[str], providers: Optional[set] = None, models: Optional[set] = None) -> Dict[str, Any]:
     """多天合并后的 24 小时分模型用量（Shift 多选日历）。"""
     dates = [d for d in dates if d]
-    cache_key = f"days:{','.join(sorted(set(dates)))}"
+    cache_key = f"days:{','.join(sorted(set(dates)))}{filter_sig(providers, models)}"
     hit = cache_get(cache_key)
     if hit is not None:
         return hit
@@ -1971,6 +2043,8 @@ def get_days_hourly(dates: List[str]) -> Dict[str, Any]:
             for r in c.fetchall():
                 parsed = parse_tokens(r["data"])
                 if not parsed:
+                    continue
+                if not item_match(parsed, providers, models):
                     continue
                 tc = parsed["msg_time"] or int(r["time_created"] or 0)
                 if tc < start or tc >= end:
@@ -2063,13 +2137,13 @@ def get_days_hourly(dates: List[str]) -> Dict[str, Any]:
         "hourly_models": top_models + ["其他"],
         "peak_hour": max(hourly, key=lambda x: x["tokens"])["hour"] if any(h["tokens"] for h in hourly) else None,
     }
-    result.update(aggregate_dates_ranks(sorted(set(dates[:32]))))
+    result.update(aggregate_dates_ranks(sorted(set(dates[:32])), providers=providers, models=models))
     cache_set(cache_key, result)
     return result
 
 
-def export_csv(range_key: str) -> str:
-    items = collect_rows(range_key)
+def export_csv(range_key: str, providers: Optional[set] = None, models: Optional[set] = None) -> str:
+    items = collect_rows(range_key, providers=providers, models=models)
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(
@@ -2476,6 +2550,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body_b)
                 return
 
+            if path == "/api/settings":
+                if not self._require_auth():
+                    self._json({"ok": False, "error": "unauthorized", "login": "/login"}, 401)
+                    return
+                body = self._read_body_json()
+                patch: Dict[str, Any] = {}
+                if isinstance(body.get("costPrices"), dict):
+                    patch["costPrices"] = body["costPrices"]
+                if not patch:
+                    self._json({"ok": False, "error": "empty settings"}, 400)
+                    return
+                saved = save_settings(patch)
+                self._json({"ok": True, "settings": saved})
+                return
+
             self._json({"ok": False, "error": "not found", "path": path}, 404)
         except BrokenPipeError:
             pass
@@ -2567,8 +2656,9 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/overview" or path == "/api/usage":
                 rk = qs.get("range", "7")
+                prov, mods = parse_filter(qs)
                 try:
-                    self._json(aggregate(rk))
+                    self._json(aggregate(rk, prov, mods))
                 except FileNotFoundError as e:
                     self._json({"ok": False, "error": str(e)}, 503)
                 except Exception as e:
@@ -2580,8 +2670,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not sid:
                     self._json({"ok": False, "error": "missing id"}, 400)
                     return
+                prov, mods = parse_filter(qs)
                 try:
-                    self._json(session_detail(sid))
+                    self._json(session_detail(sid, prov, mods))
                 except Exception as e:
                     self._json({"ok": False, "error": str(e)}, 500)
                 return
@@ -2591,8 +2682,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not date_s:
                     self._json({"ok": False, "error": "missing date"}, 400)
                     return
+                prov, mods = parse_filter(qs)
                 try:
-                    self._json(get_day_hourly(date_s))
+                    self._json(get_day_hourly(date_s, prov, mods))
                 except Exception as e:
                     self._json({"ok": False, "error": str(e)}, 500)
                 return
@@ -2603,8 +2695,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not date_list:
                     self._json({"ok": False, "error": "missing dates"}, 400)
                     return
+                prov, mods = parse_filter(qs)
                 try:
-                    self._json(get_days_hourly(date_list))
+                    self._json(get_days_hourly(date_list, prov, mods))
                 except Exception as e:
                     self._json({"ok": False, "error": str(e)}, 500)
                 return
@@ -2613,10 +2706,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(get_user_quota())
                 return
 
+            if path == "/api/settings":
+                self._json({"ok": True, "settings": load_settings()})
+                return
+
             if path == "/api/export.csv":
                 rk = qs.get("range", "7")
+                prov, mods = parse_filter(qs)
                 try:
-                    csv_text = export_csv(rk)
+                    csv_text = export_csv(rk, prov, mods)
                 except Exception as e:
                     self._json({"ok": False, "error": str(e)}, 500)
                     return
