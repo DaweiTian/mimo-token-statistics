@@ -395,79 +395,81 @@ _FULL_ITEMS_TTL = 180.0  # 一次全量扫描后，各时间范围共用内存�
 # 生成速度可信上限：分片时间戳失真（一次性落库）时算出的 tok/s 会远超真实解码速度
 SPEED_MAX_TOK_S = 300.0
 
-_PART_SPANS: Optional[Dict[str, Dict[str, int]]] = None
-_PART_SPANS_AT = 0.0
-
-
-def load_part_spans(force: bool = False) -> Dict[str, Dict[str, int]]:
-    """message_id -> {first_ts, gen_ms}（来自 part 表的流式分片时间）。
+def load_part_spans_for(message_ids: List[str]) -> Dict[str, Dict[str, int]]:
+    """按需取指定消息的流式分片时间：message_id -> {first_ts, gen_ms}。
 
     first_ts：首个非 synthetic 内容分片（reasoning/text/tool）的创建时间，用于估算首 token 时间；
     gen_ms：reasoning/text 分片 (updated-created) 之和，用于估算纯生成速度。
+    只查本次扫描到的消息，避免整表扫 part。
     """
-    global _PART_SPANS, _PART_SPANS_AT
-    now = time.time()
-    if not force and _PART_SPANS is not None and now - _PART_SPANS_AT < _FULL_ITEMS_TTL:
-        return _PART_SPANS
+    spans: Dict[str, Dict[str, int]] = {}
+    ids = [i for i in (message_ids or []) if i]
+    if not ids:
+        return spans
 
     conn = open_db()
     try:
         c = conn.cursor()
-        try:
-            c.execute(
-                """
-                SELECT message_id, time_created, time_updated,
-                       json_extract(data, '$.type') AS ptype,
-                       json_extract(data, '$.synthetic') AS syn
-                FROM part
-                """
-            )
-            raw_rows = [
-                (r["message_id"], int(r["time_created"] or 0), int(r["time_updated"] or 0), r["ptype"], bool(r["syn"]))
-                for r in c.fetchall()
-            ]
-        except Exception:
-            c.execute("SELECT message_id, time_created, time_updated, data FROM part")
-            raw_rows = []
-            for r in c.fetchall():
-                try:
-                    pd = json.loads(r["data"] or "")
-                except Exception:
-                    continue
-                if not isinstance(pd, dict):
-                    continue
-                raw_rows.append(
-                    (r["message_id"], int(r["time_created"] or 0), int(r["time_updated"] or 0), pd.get("type"), bool(pd.get("synthetic")))
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            ph = ",".join("?" * len(chunk))
+            try:
+                c.execute(
+                    f"""
+                    SELECT message_id, time_created, time_updated,
+                           json_extract(data, '$.type') AS ptype,
+                           json_extract(data, '$.synthetic') AS syn
+                    FROM part WHERE message_id IN ({ph})
+                    """,
+                    chunk,
                 )
+                raw_rows = [
+                    (r["message_id"], int(r["time_created"] or 0), int(r["time_updated"] or 0), r["ptype"], bool(r["syn"]))
+                    for r in c.fetchall()
+                ]
+            except Exception:
+                c.execute(f"SELECT message_id, time_created, time_updated, data FROM part WHERE message_id IN ({ph})", chunk)
+                raw_rows = []
+                for r in c.fetchall():
+                    try:
+                        pd = json.loads(r["data"] or "")
+                    except Exception:
+                        continue
+                    if not isinstance(pd, dict):
+                        continue
+                    raw_rows.append(
+                        (r["message_id"], int(r["time_created"] or 0), int(r["time_updated"] or 0), pd.get("type"), bool(pd.get("synthetic")))
+                    )
+            for msg_id, tc, tu, ptype, syn in raw_rows:
+                if syn or not msg_id or not tc:
+                    continue
+                sp = spans.setdefault(msg_id, {"first_ts": 0, "gen_ms": 0})
+                if ptype in ("reasoning", "text", "tool"):
+                    if not sp["first_ts"] or tc < sp["first_ts"]:
+                        sp["first_ts"] = tc
+                if ptype in ("reasoning", "text") and tu and tu > tc:
+                    sp["gen_ms"] += tu - tc
     finally:
         conn.close()
-
-    spans: Dict[str, Dict[str, int]] = {}
-    for msg_id, tc, tu, ptype, syn in raw_rows:
-        if syn or not msg_id or not tc:
-            continue
-        sp = spans.setdefault(msg_id, {"first_ts": 0, "gen_ms": 0})
-        if ptype in ("reasoning", "text", "tool"):
-            if not sp["first_ts"] or tc < sp["first_ts"]:
-                sp["first_ts"] = tc
-        if ptype in ("reasoning", "text") and tu and tu > tc:
-            sp["gen_ms"] += tu - tc
-    _PART_SPANS = spans
-    _PART_SPANS_AT = now
     return spans
 
 
-def attach_speed(msg_id: Optional[str], parsed: Dict[str, Any]) -> Dict[str, Any]:
+def attach_speed(
+    msg_id: Optional[str],
+    parsed: Dict[str, Any],
+    span: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
     """为消息补充 ttft / gen_ms / speed / thru 字段并写回 parsed。
 
     ttft：首个分片时间 − 消息创建（毫秒，0=不可用）；
     speed：(output+reasoning) ÷ 生成活跃时长（tok/s，仅保留可信样本，0=不可用）；
     thru：(output+reasoning) ÷ 全程耗时（tok/s，含排队/预填充/工具执行）。
+    span 来自 load_part_spans_for()，缺省视为该消息没有分片时间。
     """
     gen_tokens = int(parsed.get("output") or 0) + int(parsed.get("reasoning") or 0)
     duration = int(parsed.get("duration") or 0)
     created = int(parsed.get("msg_time") or 0)
-    span = (load_part_spans().get(msg_id) if msg_id else None) or {}
+    span = span or {}
     first_ts = int(span.get("first_ts") or 0)
     gen_ms = int(span.get("gen_ms") or 0)
 
@@ -603,6 +605,10 @@ def init_archive() -> None:
                     created INTEGER NOT NULL DEFAULT 0,
                     updated INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS sync_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
             conn.commit()
@@ -634,8 +640,34 @@ def _turn_fingerprint(it: Dict[str, Any]) -> str:
     return "|".join(str(v) for v in vals)
 
 
-def archive_sync(items: List[Dict[str, Any]], meta: Optional[Dict[str, Any]] = None) -> None:
-    """把本轮扫描到的统计行落入归档库；只写新增/变化行，从不删除。"""
+def scan_watermark(conn: Optional[sqlite3.Connection] = None) -> int:
+    """源库 message 表的扫描水位线（time_updated 毫秒）；0 = 尚未建立，需全量扫。"""
+    own = conn is None
+    if own:
+        conn = _arch_db()
+    try:
+        r = conn.execute("SELECT value FROM sync_state WHERE key = 'msg_scan_wm'").fetchone()
+    except Exception:
+        return 0
+    finally:
+        if own:
+            conn.close()
+    try:
+        return int((r["value"] if r else 0) or 0)
+    except Exception:
+        return 0
+
+
+def archive_sync(
+    items: List[Dict[str, Any]],
+    meta: Optional[Dict[str, Any]] = None,
+    watermark: Optional[int] = None,
+) -> bool:
+    """把本轮扫描到的统计行落入归档库；只写新增/变化行，从不删除。
+
+    watermark 为本轮覆盖到的最大 time_updated，与归档写入同一事务推进——
+    归档没写成则水位线不动，下次从旧进度重扫，不会漏行。
+    """
     global _ARCH_FP, _ARCH_FP_LOADED
     try:
         with _ARCHIVE_LOCK:
@@ -723,7 +755,16 @@ def archive_sync(items: List[Dict[str, Any]], meta: Optional[Dict[str, Any]] = N
                         """,
                         srows,
                     )
+                if watermark:
+                    cur.execute(
+                        """
+                        INSERT INTO sync_state (key, value) VALUES ('msg_scan_wm', ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        (str(int(watermark)),),
+                    )
                 conn.commit()
+                return True
             except Exception:
                 try:
                     conn.rollback()
@@ -733,7 +774,8 @@ def archive_sync(items: List[Dict[str, Any]], meta: Optional[Dict[str, Any]] = N
             finally:
                 conn.close()
     except Exception as e:
-        print(f"[archive] 写入失败（统计仍可用，仅本次未归档）: {e}")
+        print(f"[archive] 写入失败（统计仍可用，水位线不动，下次重扫）: {e}")
+        return False
 
 
 def load_archive_items() -> List[Dict[str, Any]]:
@@ -844,27 +886,50 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
     ):
         return _FULL_ITEMS
 
+    # 水位线：0 = 首次建仓需整表扫；>0 = 只取 time_updated >= 水位线的行
+    # （含被事后改写的旧行，因此新增与改写都能捕获）
+    try:
+        wm = scan_watermark()
+    except Exception:
+        wm = 0
+
     conn = open_db()
     try:
         c = conn.cursor()
+        cols = "id, session_id, data, time_created, time_updated"
         # SQL 预过滤：只取 assistant，显著减少 JSON 解析量
         try:
-            c.execute(
-                """
-                SELECT id, session_id, data, time_created
-                FROM message
-                WHERE json_extract(data, '$.role') = 'assistant'
-                """
-            )
+            if wm > 0:
+                c.execute(
+                    f"SELECT {cols} FROM message"
+                    " WHERE time_updated >= ? AND json_extract(data, '$.role') = 'assistant'",
+                    (wm,),
+                )
+            else:
+                c.execute(f"SELECT {cols} FROM message WHERE json_extract(data, '$.role') = 'assistant'")
             rows = c.fetchall()
-            if not rows:
+            if not rows and wm <= 0:
                 raise sqlite3.OperationalError("empty json_extract")
         except Exception:
-            c.execute("SELECT id, session_id, data, time_created FROM message")
+            if wm > 0:
+                c.execute(f"SELECT {cols} FROM message WHERE time_updated >= ?", (wm,))
+            else:
+                c.execute(f"SELECT {cols} FROM message")
             rows = c.fetchall()
         meta = _load_session_meta()
     finally:
         conn.close()
+
+    max_tu = 0
+    for r in rows:
+        try:
+            tu = int(r["time_updated"] or 0)
+        except Exception:
+            tu = 0
+        if tu > max_tu:
+            max_tu = tu
+
+    spans = load_part_spans_for([r["id"] for r in rows])
 
     sessions = meta["sessions"]
     items: List[Dict[str, Any]] = []
@@ -872,7 +937,7 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
         parsed = parse_tokens(r["data"])
         if not parsed:
             continue
-        attach_speed(r["id"], parsed)
+        attach_speed(r["id"], parsed, spans.get(r["id"]))
         tc = parsed["msg_time"] or int(r["time_created"] or 0)
         sid = r["session_id"] or ""
         smeta = sessions.get(sid) or {}
@@ -892,7 +957,7 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
                 **parsed,
             }
         )
-    archive_sync(items, meta)
+    archive_sync(items, meta, watermark=max_tu or None)
     merged: Dict[str, Any] = {}
     for it in load_archive_items():
         iid = it.get("id") or ""

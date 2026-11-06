@@ -98,6 +98,8 @@ Windows 可双击 `启动统计服务.bat`；结束时可用 `停止统计服务
 
 **归档库**：客户端删除会话时 `mimocode.db` 里的行会一并消失，实时统计会跟着缩水。因此服务会把每条统计行按 message id upsert 进 `data/archive.db`（只增不删），出数时合并「归档 ∪ 当前库」。归档表**只存统计口径字段**（token 计数 / 模型 / Provider / 耗时与派生速度，以及会话标题与目录），**不存任何消息正文**。
 
+源库扫描按 `time_updated` 水位线增量进行，只读上次之后新增或被改写的行（水位线存在 `data/archive.db` 的 `sync_state` 表里）；水位线与归档写入同一事务推进，同步中途失败就从旧进度重扫，不会漏行。首扫自动全量建仓。
+
 - **总消耗** = `input + output + reasoning + cache.read + cache.write`  
   （消息中存在 `tokens.total` 时优先使用该字段）
 - **命中率** = `cache.read / (cache.read + cache.write + input)`
