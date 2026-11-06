@@ -12,4 +12,5 @@ Thumbs.db
 .idea/
 .vscode/
 settings.json
+data/
 archive.db

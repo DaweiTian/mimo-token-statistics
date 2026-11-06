@@ -611,16 +611,30 @@
       const el = $(id);
       if (el) el.textContent = text;
     };
+    // 历史累计：全部有记录的用量，不受顶部区间影响
+    const at = data.all_time || {};
+    set("#kpi-alltime", at.fmt || formatTok(at.tokens));
+    set("#kpi-alltime-meta", `${exact(at.tokens || 0)} tokens · ${at.sessions || 0} 会话 · ${exact(at.turns || 0)} 请求`);
+
+    // 预估总费用：跟随区间（选「全部历史」即全量），按当前配置的模型单价折算
+    const costModels = data.by_model || [];
+    const rangeCost = anyPricesSet() && costModels.length ? sumCost(costModels.map((m) => calcCost(m, m.model))) : null;
+    set("#kpi-cost", rangeCost ? `≈ ${fmtCost(rangeCost.total)} 元` : "—");
+    const costMeta = $("#kpi-cost-meta");
+    if (costMeta) {
+      costMeta.innerHTML = rangeCost
+        ? `<span title="按各模型单价折算，未配置的模型用默认单价；缓存写入按输入单价计">${escapeHtml(data.range_label || "")} · 按 ${costModels.length} 个模型折算</span>`
+        : "未配置模型单价";
+    }
+
     set("#kpi-today", formatTok(t.today));
     set("#kpi-today-meta", `${exact(t.today)} tokens`);
     set("#kpi-total", t.fmt || formatTok(t.tokens));
     const totalMeta = $("#kpi-total-meta");
     if (totalMeta) {
-      const models = data.by_model || [];
-      const cost = anyPricesSet() && models.length ? sumCost(models.map((m) => calcCost(m, m.model))) : null;
       totalMeta.innerHTML = `${exact(t.tokens)} tokens · 日均 ${t.avg_daily_fmt}${
-        cost ? ` · <span title="按各模型单价折算，未配置的模型用默认单价">≈ ${fmtCost(cost.total)} 元</span>` : ""
-      }${trend ? " " + trendBadge(trend.tokens_delta_pct, trend.label) : ""}`;
+        trend ? " " + trendBadge(trend.tokens_delta_pct, trend.label) : ""
+      }`;
     }
     set("#kpi-turns", exact(t.turns));
     const turnsMeta = $("#kpi-turns-meta");

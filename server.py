@@ -543,7 +543,8 @@ def _parse_message_rows(rows) -> List[Dict[str, Any]]:
 # 正文；写入按 message id upsert、只增不删。出数时按 id 合并「归档 ∪ 当前
 # 库」，同 id 以当前库为准。
 
-ARCHIVE_FILE = FRONTEND_ROOT / "archive.db"
+ARCHIVE_DIR = FRONTEND_ROOT / "data"
+ARCHIVE_FILE = ARCHIVE_DIR / "archive.db"
 _ARCHIVE_LOCK = threading.RLock()  # 可重入：archive_sync 持锁后会经 _arch_db() 回到 init_archive
 _ARCH_READY = False
 _ARCH_FP_LOADED = False
@@ -564,6 +565,10 @@ def init_archive() -> None:
     with _ARCHIVE_LOCK:
         if _ARCH_READY:
             return
+        ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+        legacy = FRONTEND_ROOT / "archive.db"
+        if legacy.is_file() and not ARCHIVE_FILE.exists():
+            os.replace(legacy, ARCHIVE_FILE)  # 旧位置整库搬迁，保留已归档数据
         conn = sqlite3.connect(str(ARCHIVE_FILE), timeout=8)
         try:
             conn.executescript(
@@ -965,6 +970,20 @@ def aggregate(range_key: str, providers: Optional[set] = None, models: Optional[
     hit = cache_get(cache_key)
     if hit is not None:
         return hit
+
+    # ── 历史累计（不受顶部区间影响，供「历史累计」卡片）──
+    # 注意：必须在函数开头算，后面 models 会被累加器重新赋值遮蔽掉过滤参数
+    all_items = load_full_items()
+    if providers or models:
+        all_items = [it for it in all_items if item_match(it, providers, models)]
+    all_tokens = sum(it["total"] for it in all_items)
+    all_time = {
+        "tokens": all_tokens,
+        "fmt": format_token_lx(all_tokens),
+        "turns": len(all_items),
+        "sessions": len({it["session_id"] for it in all_items if it["session_id"]}),
+        "models": len({it.get("model") or "unknown" for it in all_items}),
+    }
 
     # 热力图至少铺 26 周，观感接近 GitHub contribution graph
     HEATMAP_MIN_DAYS = 182
@@ -1637,6 +1656,7 @@ def aggregate(range_key: str, providers: Optional[set] = None, models: Optional[
         "db_exists": MIMO_DB_PATH.exists(),
         "chart_days": chart_days,
         "heat_days": heat_days,
+        "all_time": all_time,
         "totals": {
             "tokens": total,
             "fmt": format_token_lx(total),

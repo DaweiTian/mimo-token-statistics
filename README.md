@@ -96,7 +96,7 @@ Windows 可双击 `启动统计服务.bat`；结束时可用 `停止统计服务
 
 数据仅来自本机 `mimocode.db`，解析 **assistant** 消息中的 `tokens` 字段；统计过程不调用小米 API，数据库以只读方式打开（`mode=ro`）。
 
-**归档库**：客户端删除会话时 `mimocode.db` 里的行会一并消失，实时统计会跟着缩水。因此服务会把每条统计行按 message id upsert 到同目录的 `archive.db`（只增不删），出数时合并「归档 ∪ 当前库」。归档表**只存统计口径字段**（token 计数 / 模型 / Provider / 耗时与派生速度，以及会话标题与目录），**不存任何消息正文**。
+**归档库**：客户端删除会话时 `mimocode.db` 里的行会一并消失，实时统计会跟着缩水。因此服务会把每条统计行按 message id upsert 进 `data/archive.db`（只增不删），出数时合并「归档 ∪ 当前库」。归档表**只存统计口径字段**（token 计数 / 模型 / Provider / 耗时与派生速度，以及会话标题与目录），**不存任何消息正文**。
 
 - **总消耗** = `input + output + reasoning + cache.read + cache.write`  
   （消息中存在 `tokens.total` 时优先使用该字段）
@@ -117,7 +117,7 @@ Windows 可双击 `启动统计服务.bat`；结束时可用 `停止统计服务
 | 路径 | 用途 |
 |------|------|
 | 本机 `mimocode.db`（自动探测，见「环境要求」） | 会话与消息 token（必需） |
-| 同目录 `archive.db`（自动创建） | 统计口径永久归档，防删除会话后统计缩水（不含会话内容） |
+| `data/archive.db`（自动创建，运行期数据） | 统计口径永久归档，防删除会话后统计缩水（不含会话内容） |
 | Windows：`%APPDATA%\Xiaomi MiMo\Partitions\xiaomi-account\...\Cookies` | 可选：SSO cookie，供 `/api/quota` 查询周配额 |
 | macOS：`~/Library/Application Support/Xiaomi MiMo/...` | 同上 |
 

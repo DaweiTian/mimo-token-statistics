@@ -94,7 +94,7 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
   display: flex;
   align-items: center;
   gap: 16px;
-  padding: 0 20px;
+  padding: 0 1.5cm;
   background: color-mix(in srgb, var(--bg-elevated) 88%, transparent);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -650,9 +650,9 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
 
 /* ── Main ────────────────────────────────────────────────── */
 .main {
-  width: min(1280px, 100%);
+  width: 100%;
   margin: 0 auto;
-  padding: 16px 20px 40px;
+  padding: 16px 1.5cm 40px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -681,7 +681,7 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
 /* ── KPI ─────────────────────────────────────────────────── */
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 12px;
 }
 .kpi-card {
@@ -1979,6 +1979,7 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
   .stats-grid { grid-template-columns: 1fr; }
   .top-grid { grid-template-columns: 1fr; }
   .insight-grid { grid-template-columns: repeat(2, 1fr); }
+  .main { padding: 14px 14px 32px; }
   .topbar {
     flex-wrap: wrap;
     height: auto;
