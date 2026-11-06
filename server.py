@@ -11,7 +11,7 @@ Xiaomi MiMo Token Statistics
 
 用法:
   python server.py
-  python server.py --port 8765 --host 0.0.0.0 --password root
+  python server.py --port 8765 --host 0.0.0.0 --password 强口令
   python server.py --no-auth
 """
 
@@ -100,12 +100,15 @@ COOKIE_CANDIDATES = [
 ]
 FRONTEND_ROOT = Path(__file__).resolve().parent
 DEFAULT_PORT = 8765
-DEFAULT_PASSWORD = "root"
 AUTH_COOKIE = "mimo_stats_auth"
 AUTH_ENABLED = True
-AUTH_PASSWORD = DEFAULT_PASSWORD
+AUTH_PASSWORD = ""  # 无内置默认口令；启用登录时由 --password / 环境变量提供
 _AUTH_TOKENS: set = set()
 _AUTH_LOCK = threading.Lock()
+_LOGIN_FAILS: Dict[str, List[float]] = {}
+_LOGIN_FAILS_LOCK = threading.Lock()
+LOGIN_MAX_FAILS = 10
+LOGIN_LOCKOUT_SEC = 300
 
 MIME = {
     ".html": "text/html; charset=utf-8",
@@ -124,9 +127,11 @@ MIME = {
 
 # ── cache ────────────────────────────────────────────────────────────────────
 
-_CACHE: Dict[str, Tuple[float, Any]] = {}
+_CACHE: Dict[str, Tuple[float, int, Any]] = {}
 _CACHE_LOCK = threading.Lock()
 CACHE_TTL = 180.0  # seconds — 与内存 items 缓存一致，范围切换可秒回
+CACHE_MAX_KEYS = 256  # 硬上限：大量 providers/models 筛选组合会撑爆缓存
+_ITEMS_GEN = 0  # items 每次刷新 +1；派生缓存绑定代数，数据更新后自动失效
 
 
 def cache_get(key: str) -> Optional[Any]:
@@ -134,8 +139,8 @@ def cache_get(key: str) -> Optional[Any]:
         hit = _CACHE.get(key)
         if not hit:
             return None
-        ts, val = hit
-        if time.time() - ts > CACHE_TTL:
+        ts, gen, val = hit
+        if time.time() - ts > CACHE_TTL or gen != _ITEMS_GEN:
             _CACHE.pop(key, None)
             return None
         return val
@@ -143,7 +148,17 @@ def cache_get(key: str) -> Optional[Any]:
 
 def cache_set(key: str, val: Any) -> None:
     with _CACHE_LOCK:
-        _CACHE[key] = (time.time(), val)
+        now = time.time()
+        _CACHE[key] = (now, _ITEMS_GEN, val)
+        if len(_CACHE) > CACHE_MAX_KEYS:
+            stale = [k for k, (ts, g, _) in _CACHE.items() if now - ts > CACHE_TTL or g != _ITEMS_GEN]
+            for k in stale:
+                _CACHE.pop(k, None)
+        if len(_CACHE) > CACHE_MAX_KEYS:
+            # 过期项清完仍超限：淘汰最旧的，避免被任意多的 filter 组合撑爆
+            overflow = len(_CACHE) - CACHE_MAX_KEYS
+            for k, _ in sorted(_CACHE.items(), key=lambda kv: kv[1][0])[:overflow]:
+                _CACHE.pop(k, None)
 
 
 def cache_clear() -> None:
@@ -304,6 +319,9 @@ def parse_tokens(raw: Optional[str]) -> Optional[Dict[str, int]]:
     }
 
 
+MAX_RANGE_DAYS = 3650  # range 参数上界，防超大值拖垮日历/图表分配
+
+
 def range_days(range_key: str) -> Optional[int]:
     """返回要纳入统计的天数；None = 全部历史。"""
     k = (range_key or "7").lower()
@@ -317,7 +335,7 @@ def range_days(range_key: str) -> Optional[int]:
         return 7
     if n <= 0:
         return None
-    return n
+    return min(n, MAX_RANGE_DAYS)
 
 
 def range_label(range_key: str) -> str:
@@ -391,9 +409,11 @@ _FULL_ITEMS: Optional[List[Dict[str, Any]]] = None
 _FULL_META: Optional[Dict[str, Any]] = None
 _FULL_ITEMS_AT = 0.0
 _FULL_ITEMS_TTL = 180.0  # 一次全量扫描后，各时间范围共用内存结果
+_SCAN_LOCK = threading.Lock()  # 串行化源库扫描，避免 TTL 到期时的惊群重复扫
 
 # 生成速度可信上限：分片时间戳失真（一次性落库）时算出的 tok/s 会远超真实解码速度
 SPEED_MAX_TOK_S = 300.0
+
 
 def load_part_spans_for(message_ids: List[str]) -> Dict[str, Dict[str, int]]:
     """按需取指定消息的流式分片时间：message_id -> {first_ts, gen_ms}。
@@ -549,8 +569,6 @@ ARCHIVE_DIR = FRONTEND_ROOT / "data"
 ARCHIVE_FILE = ARCHIVE_DIR / "archive.db"
 _ARCHIVE_LOCK = threading.RLock()  # 可重入：archive_sync 持锁后会经 _arch_db() 回到 init_archive
 _ARCH_READY = False
-_ARCH_FP_LOADED = False
-_ARCH_FP: Dict[str, str] = {}
 
 
 def _arch_db() -> sqlite3.Connection:
@@ -668,15 +686,19 @@ def archive_sync(
     watermark 为本轮覆盖到的最大 time_updated，与归档写入同一事务推进——
     归档没写成则水位线不动，下次从旧进度重扫，不会漏行。
     """
-    global _ARCH_FP, _ARCH_FP_LOADED
     try:
         with _ARCHIVE_LOCK:
             conn = _arch_db()
             try:
                 cur = conn.cursor()
-                if not _ARCH_FP_LOADED:
-                    _ARCH_FP = {r["id"]: (r["fp"] or "") for r in cur.execute("SELECT id, fp FROM turn")}
-                    _ARCH_FP_LOADED = True
+                # 只查本批次涉及的 id 的指纹（主键点查），避免常驻 O(全部消息) 的字典
+                batch_ids = [it["id"] for it in items if it.get("id")]
+                known: Dict[str, str] = {}
+                for i in range(0, len(batch_ids), 400):
+                    chunk = batch_ids[i:i + 400]
+                    ph = ",".join("?" * len(chunk))
+                    for r in cur.execute(f"SELECT id, fp FROM turn WHERE id IN ({ph})", chunk):
+                        known[r["id"]] = r["fp"] or ""
 
                 rows = []
                 for it in items:
@@ -684,9 +706,8 @@ def archive_sync(
                     if not tid:
                         continue
                     fp = _turn_fingerprint(it)
-                    if _ARCH_FP.get(tid) == fp:
+                    if known.get(tid) == fp:
                         continue
-                    _ARCH_FP[tid] = fp
                     rows.append((
                         tid,
                         it.get("session_id") or "",
@@ -876,16 +897,34 @@ def session_meta_lookup(session_id: str) -> Optional[Dict[str, Any]]:
 
 def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
     """全量 assistant token 行（带内存缓存，供各 range 复用）。"""
-    global _FULL_ITEMS, _FULL_META, _FULL_ITEMS_AT
-    now = time.time()
+    global _FULL_ITEMS, _FULL_META, _FULL_ITEMS_AT, _ITEMS_GEN
     if (
         not force
         and _FULL_ITEMS is not None
         and _FULL_META is not None
-        and now - _FULL_ITEMS_AT < _FULL_ITEMS_TTL
+        and time.time() - _FULL_ITEMS_AT < _FULL_ITEMS_TTL
     ):
         return _FULL_ITEMS
 
+    with _SCAN_LOCK:
+        # 双重检查：排队等锁期间可能已被别的线程刷新，避免重复扫描
+        if (
+            not force
+            and _FULL_ITEMS is not None
+            and _FULL_META is not None
+            and time.time() - _FULL_ITEMS_AT < _FULL_ITEMS_TTL
+        ):
+            return _FULL_ITEMS
+        items, meta = _scan_items()
+        _FULL_ITEMS = items
+        _FULL_META = meta
+        _FULL_ITEMS_AT = time.time()
+        _ITEMS_GEN += 1  # 派生缓存（aggregate 等）随数据版本整体失效
+        return items
+
+
+def _scan_items() -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """扫源库（按水位线增量）并合并归档，返回 (items, meta)。调用方需持 _SCAN_LOCK。"""
     # 水位线：0 = 首次建仓需整表扫；>0 = 只取 time_updated >= 水位线的行
     # （含被事后改写的旧行，因此新增与改写都能捕获）
     try:
@@ -932,7 +971,7 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
     spans = load_part_spans_for([r["id"] for r in rows])
 
     sessions = meta["sessions"]
-    items: List[Dict[str, Any]] = []
+    scanned: List[Dict[str, Any]] = []
     for r in rows:
         parsed = parse_tokens(r["data"])
         if not parsed:
@@ -946,7 +985,7 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
             pname = os.path.basename(directory.rstrip("/\\")) or directory
         else:
             pname = "(未分配目录)"
-        items.append(
+        scanned.append(
             {
                 "id": r["id"],
                 "session_id": sid,
@@ -957,19 +996,16 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
                 **parsed,
             }
         )
-    archive_sync(items, meta, watermark=max_tu or None)
+    archive_sync(scanned, meta, watermark=max_tu or None)
+
     merged: Dict[str, Any] = {}
     for it in load_archive_items():
         iid = it.get("id") or ""
         if iid:
             merged[iid] = it
-    for it in items:
+    for it in scanned:
         merged[it["id"]] = it  # 当前库同 id 覆盖归档（更新过的行）
-    items = sorted(merged.values(), key=lambda x: x["time"])
-    _FULL_ITEMS = items
-    _FULL_META = meta
-    _FULL_ITEMS_AT = now
-    return items
+    return sorted(merged.values(), key=lambda x: x["time"]), meta
 
 
 def parse_filter(qs: Dict[str, str]) -> Tuple[Optional[set], Optional[set]]:
@@ -1354,22 +1390,28 @@ def aggregate(range_key: str, providers: Optional[set] = None, models: Optional[
         )
     days_list.sort(key=lambda x: x["date"])
 
+    # 模型 -> [(sid, tokens)] 一次倒排，替代 O(模型×会话) 的双重扫描
+    sess_by_model: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
+    for sid, s in sess_agg.items():
+        for mid_, mt_ in (s.get("models") or {}).items():
+            if mt_ > 0:
+                sess_by_model[mid_].append((sid, mt_))
+
     by_model = []
     for mid, m in sorted(model_agg.items(), key=lambda x: -x[1]["tokens"]):
         top_sess = []
-        for sid, s in sess_agg.items():
-            mt = s["models"].get(mid, 0)
-            if mt > 0:
-                top_sess.append(
-                    {
-                        "id": sid,
-                        "title": (s["title"] or sid)[:60],
-                        "tokens": mt,
-                        "fmt": format_token_lx(mt),
-                        "project_name": s["project_name"],
-                        "share": round(mt / s["tokens"] * 100, 1) if s["tokens"] else 0,
-                    }
-                )
+        for sid, mt in sess_by_model.get(mid, ()):
+            s = sess_agg[sid]
+            top_sess.append(
+                {
+                    "id": sid,
+                    "title": (s["title"] or sid)[:60],
+                    "tokens": mt,
+                    "fmt": format_token_lx(mt),
+                    "project_name": s["project_name"],
+                    "share": round(mt / s["tokens"] * 100, 1) if s["tokens"] else 0,
+                }
+            )
         top_sess.sort(key=lambda x: -x["tokens"])
         durs = sorted(model_durations.get(mid) or [])
         avg_dur = int(round(sum(durs) / len(durs))) if durs else 0
@@ -1413,18 +1455,20 @@ def aggregate(range_key: str, providers: Optional[set] = None, models: Optional[
             for mid, st in sorted(pv["model_stats"].items(), key=lambda x: -x[1]["tokens"])
         ]
         top_sess = []
-        for sid, s in sess_agg.items():
-            if sid in pv["sessions"]:
-                top_sess.append(
-                    {
-                        "id": sid,
-                        "title": (s["title"] or sid)[:60],
-                        "tokens": s["tokens"],
-                        "fmt": format_token_lx(s["tokens"]),
-                        "turns": s["turns"],
-                        "project_name": s["project_name"],
-                    }
-                )
+        for sid in pv["sessions"]:
+            s = sess_agg.get(sid)
+            if not s:
+                continue
+            top_sess.append(
+                {
+                    "id": sid,
+                    "title": (s["title"] or sid)[:60],
+                    "tokens": s["tokens"],
+                    "fmt": format_token_lx(s["tokens"]),
+                    "turns": s["turns"],
+                    "project_name": s["project_name"],
+                }
+            )
         top_sess.sort(key=lambda x: -x["tokens"])
         durs = sorted(pv["durations"])
         avg_dur = int(round(sum(durs) / len(durs))) if durs else 0
@@ -2298,18 +2342,20 @@ def aggregate_dates_ranks(dates: List[str], providers: Optional[set] = None, mod
             for mid, st in sorted(pv["model_stats"].items(), key=lambda x: -x[1]["tokens"])
         ]
         top_sess = []
-        for sid, s in sess_agg.items():
-            if sid in pv["sessions"]:
-                top_sess.append(
-                    {
-                        "id": sid,
-                        "title": (s["title"] or sid)[:60],
-                        "tokens": s["tokens"],
-                        "fmt": format_token_lx(s["tokens"]),
-                        "turns": s["turns"],
-                        "project_name": s["project_name"],
-                    }
-                )
+        for sid in pv["sessions"]:
+            s = sess_agg.get(sid)
+            if not s:
+                continue
+            top_sess.append(
+                {
+                    "id": sid,
+                    "title": (s["title"] or sid)[:60],
+                    "tokens": s["tokens"],
+                    "fmt": format_token_lx(s["tokens"]),
+                    "turns": s["turns"],
+                    "project_name": s["project_name"],
+                }
+            )
         top_sess.sort(key=lambda x: -x["tokens"])
         durs = sorted(pv["durations"])
         avg_dur = int(round(sum(durs) / len(durs))) if durs else 0
@@ -2474,6 +2520,12 @@ def get_days_hourly(dates: List[str], providers: Optional[set] = None, models: O
     return result
 
 
+def _csv_safe(v: Any) -> str:
+    """CSV 公式注入防护：Excel 等会把 =+-@ 开头的单元格当公式执行。"""
+    s = "" if v is None else str(v)
+    return "'" + s if s[:1] in ("=", "+", "-", "@") else s
+
+
 def export_csv(range_key: str, providers: Optional[set] = None, models: Optional[set] = None) -> str:
     items = collect_rows(range_key, providers=providers, models=models)
     buf = io.StringIO()
@@ -2502,12 +2554,12 @@ def export_csv(range_key: str, providers: Optional[set] = None, models: Optional
         w.writerow(
             [
                 ts,
-                it["session_id"],
-                it["title"],
-                it["project_name"],
-                it["directory"],
-                it["model"],
-                it.get("provider") or "",
+                _csv_safe(it["session_id"]),
+                _csv_safe(it["title"]),
+                _csv_safe(it["project_name"]),
+                _csv_safe(it["directory"]),
+                _csv_safe(it["model"]),
+                _csv_safe(it.get("provider") or ""),
                 it["input"],
                 it["output"],
                 it["reasoning"],
@@ -2515,7 +2567,7 @@ def export_csv(range_key: str, providers: Optional[set] = None, models: Optional
                 it["cache_write"],
                 it["total"],
                 it.get("duration", 0),
-                it.get("finish") or "",
+                _csv_safe(it.get("finish") or ""),
             ]
         )
     return buf.getvalue()
@@ -2533,12 +2585,14 @@ def get_user_quota() -> Dict[str, Any]:
         return {"ok": False, "reason": "no-cookie-db", "percent": None, "resetDate": None}
 
     pass_token = user_id = None
+    # mkdtemp 而非 mktemp：临时名可预测会被抢注；且异常路径也要保证清掉敏感副本
+    tmpdir = tempfile.mkdtemp(prefix="mimo-stats-")
     try:
-        tmp = tempfile.mktemp(suffix=".db")
+        tmp = os.path.join(tmpdir, "cookies.db")
         shutil.copy2(str(cookie_path), tmp)
         conn = sqlite3.connect(tmp, timeout=3)
-        c = conn.cursor()
         try:
+            c = conn.cursor()
             c.execute("SELECT name, value FROM cookies WHERE name IN ('passToken','userId','cUserId')")
             for name, val in c.fetchall():
                 if name == "passToken":
@@ -2547,10 +2601,12 @@ def get_user_quota() -> Dict[str, Any]:
                     user_id = val
         except Exception:
             pass
-        conn.close()
-        os.unlink(tmp)
+        finally:
+            conn.close()
     except Exception:
         return {"ok": False, "reason": "cookie-read-failed", "percent": None, "resetDate": None}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
     if not pass_token or not user_id:
         return {"ok": False, "reason": "no-sso", "percent": None, "resetDate": None}
@@ -2627,6 +2683,25 @@ def health_status() -> Dict[str, Any]:
 
 def _password_ok(candidate: str) -> bool:
     return hmac.compare_digest(str(candidate or "").encode("utf-8"), AUTH_PASSWORD.encode("utf-8"))
+
+
+def _login_locked(ip: str) -> bool:
+    """窗口内失败次数过多则临时锁定该 IP，防暴力破解。"""
+    now = time.time()
+    with _LOGIN_FAILS_LOCK:
+        stamps = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < LOGIN_LOCKOUT_SEC]
+        _LOGIN_FAILS[ip] = stamps
+        return len(stamps) >= LOGIN_MAX_FAILS
+
+
+def _login_failed(ip: str) -> None:
+    with _LOGIN_FAILS_LOCK:
+        _LOGIN_FAILS.setdefault(ip, []).append(time.time())
+
+
+def _login_ok(ip: str) -> None:
+    with _LOGIN_FAILS_LOCK:
+        _LOGIN_FAILS.pop(ip, None)
 
 
 def issue_token() -> str:
@@ -2794,16 +2869,36 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _read_body_json(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0 or length > 64 * 1024:
+    MAX_BODY = 64 * 1024
+
+    def _read_body(self) -> bytes:
+        """读取请求体。长度上界收紧，非法/超限一律按空处理，避免超大读。"""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            return b""
+        if length <= 0 or length > self.MAX_BODY:
+            return b""
+        return self.rfile.read(length)
+
+    @staticmethod
+    def _body_dict(raw: bytes) -> Dict[str, Any]:
+        """请求体解析：优先 JSON，回退 form-urlencoded。同一份字节只解析一次。"""
+        if not raw:
             return {}
-        raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
-            return data if isinstance(data, dict) else {}
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        try:
+            return dict(urllib.parse.parse_qsl(raw.decode("utf-8", "replace")))
         except Exception:
             return {}
+
+    def _read_body_json(self) -> Dict[str, Any]:
+        return self._body_dict(self._read_body())
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
@@ -2813,14 +2908,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not AUTH_ENABLED:
                     self._json({"ok": True, "enabled": False})
                     return
-                body = self._read_body_json()
-                pwd = body.get("password")
-                if pwd is None and self.headers.get("Content-Type", "").startswith("application/x-www-form-urlencoded"):
-                    form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8", "replace")))
-                    pwd = form.get("password")
+                ip = (self.client_address[0] if self.client_address else "") or ""
+                if _login_locked(ip):
+                    self._json({"ok": False, "error": "尝试次数过多，请稍后再试"}, 429)
+                    return
+                # JSON 与 form-urlencoded 都由 _body_dict 解析，只读一次请求体
+                pwd = self._read_body_json().get("password")
                 if not _password_ok(str(pwd or "")):
+                    _login_failed(ip)
                     self._json({"ok": False, "error": "密码错误"}, 401)
                     return
+                _login_ok(ip)
                 tok = issue_token()
                 body_b = json.dumps({"ok": True}).encode("utf-8")
                 self.send_response(200)
@@ -2909,7 +3007,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # 不下发 Access-Control-Allow-Origin：同源前端不需要；放开会让任意网页读走数据
         self.end_headers()
         self.wfile.write(body)
 
@@ -2937,10 +3035,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_OPTIONS(self) -> None:  # noqa: N802
+        # 不下发 Access-Control-Allow-Origin：本工具是同源前端，
+        # 放开通配符会让任意网页读走未鉴权实例的用量数据
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -2964,18 +3061,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "enabled": AUTH_ENABLED, "authed": self._require_auth()})
                 return
 
+            if not self._require_auth():
+                self._redirect_login()
+                return
+
             if path.startswith("/assets/") or path.startswith("/css/") or path.startswith("/js/"):
                 rel = path.lstrip("/")
-                # prevent path traversal
+                # 只放行三个静态子目录，且解析后必须仍落在对应子目录内：
+                # 仅约束到项目根会被 /js/../server.py 之类回跳绕过（可读到 .git、归档库）
+                top = rel.split("/", 1)[0].lower()
+                base = (FRONTEND_ROOT / top).resolve()
                 target = (FRONTEND_ROOT / rel).resolve()
-                if not str(target).startswith(str(FRONTEND_ROOT.resolve())):
+                if not str(target).startswith(str(base) + os.sep):
                     self._json({"ok": False, "error": "forbidden"}, 403)
                     return
                 self._file(target)
-                return
-
-            if not self._require_auth():
-                self._redirect_login()
                 return
 
             if path in ("/", "/index.html"):
@@ -3050,7 +3150,9 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     self._json({"ok": False, "error": str(e)}, 500)
                     return
-                fname = f"mimo-token-{rk}-{datetime.now().strftime('%Y%m%d-%H%M')}.csv"
+                # 文件名只保留安全字符：range 是用户输入，直接进响应头会造成 CRLF 注入
+                safe_rk = "".join(ch for ch in (rk or "") if (ch.isascii() and ch.isalnum()) or ch in "-_")[:24] or "all"
+                fname = f"mimo-token-{safe_rk}-{datetime.now().strftime('%Y%m%d-%H%M')}.csv"
                 body = csv_text.encode("utf-8-sig")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv; charset=utf-8")
@@ -3095,7 +3197,7 @@ def main() -> None:
         MIMO_DB_PATH = Path(args.db).expanduser().resolve()
 
     AUTH_ENABLED = bool(args.password) and not args.no_auth
-    AUTH_PASSWORD = str(args.password or DEFAULT_PASSWORD)
+    AUTH_PASSWORD = str(args.password or "")
 
     print("=" * 56)
     print("  Xiaomi MiMo Token Statistics")
@@ -3114,10 +3216,10 @@ def main() -> None:
     print(f"  地址   : http://{args.host}:{args.port}/")
     if AUTH_ENABLED:
         print(f"  登录   : 已启用（{os.environ.get('MIMO_STATS_PASSWORD') and '环境变量' or '--password'}）")
-        if AUTH_PASSWORD == DEFAULT_PASSWORD and args.host in ("0.0.0.0", "::"):
-            print("  警告   : 正在使用默认密码 root 且监听所有网卡，公网暴露前请务必改密码")
     else:
         print("  登录   : 已关闭（本机直连；如需登录加 --password 你的密码）")
+        if args.host in ("0.0.0.0", "::"):
+            print("  警告   : 未启用登录且监听所有网卡，同网段任何人都能查看你的用量")
     if args.host in ("0.0.0.0", "::"):
         try:
             import socket

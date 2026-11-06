@@ -20,7 +20,8 @@
 - **活跃模式**：周几 × 小时热力图，一眼看出一周里的工作节奏
 - **会话用量**：表格 + 关键词搜索（标题 / 项目 / 模型）+ 项目 / 模型筛选 + 排序与条数控制
 - **会话弹窗**：消耗 / 请求·次均 / 入·出·缓存 / 命中率 + Provider 分布 + 模型分布 + 每次请求明细（含响应耗时）
-- **KPI**：今日消耗、区间合计、会话请求、缓存命中率、活跃天数、请求时长（p50）；区间合计 / 会话请求带**环比**徽标（与上一等长周期对比，「今天」与昨天同时刻对比）
+- **KPI**：历史累计（不受区间影响）、预估总费用（跟随区间）、今日消耗、区间合计、会话请求、缓存命中率、活跃天数、首 token、生成速度、请求时长（p50）；区间合计 / 会话请求带**环比**徽标（与上一等长周期对比，「今天」与昨天同时刻对比）
+- **费用估算**：设置面板可按模型 ID 配置单价（元/百万 tokens，输入 / 输出 / 缓存命中分开），未配置的模型走默认单价；缓存写入按输入单价计。KPI「预估总费用」与模型 / 项目 / Provider 明细里的费用都按此折算
 - **洞察卡片**：峰值日、峰值时段、日均消耗、最耗模型、最耗项目、工具调用占比（随时间范围变化）
 - **CSV 导出**（含 provider / duration_ms / finish 列）、主题默认**跟随系统**（可手动切换并记住）、在线时 15 秒自动刷新（可暂停；快捷键 `R` 立即刷新）
 - 响应式布局：窄屏热力图横向滚动并默认露出最近日期；会话表在手机上隐藏项目列、筛选分行
@@ -48,7 +49,7 @@
 
 ### 方式一：GitHub Releases（无需安装 Git）
 
-1. 打开 [Releases](https://github.com/b0bcx/mimo-token-statistics/releases) 下载最新 Source code zip
+1. 打开 [Releases](https://github.com/DaweiTian/mimo-token-statistics/releases) 下载最新 Source code zip
 2. 解压后进入目录
 3. 运行：
 
@@ -56,12 +57,12 @@
 python server.py
 ```
 
-Windows 可双击 `启动统计服务.bat`。
+Windows 可双击 `启动统计服务.bat`——它在**后台**启动服务，不弹黑色终端窗口，服务日志写入同目录 `server.log` / `server.err.log`；停止时运行 `停止统计服务.bat`。
 
 ### 方式二：git clone
 
 ```bash
-git clone https://github.com/b0bcx/mimo-token-statistics.git
+git clone https://github.com/DaweiTian/mimo-token-statistics.git
 cd mimo-token-statistics
 
 # 默认 http://0.0.0.0:8765（本机可用 http://127.0.0.1:8765）
@@ -73,7 +74,7 @@ python server.py --db "/path/to/mimocode.db"
 python server.py --password 强口令        # 启用登录
 ```
 
-Windows 可双击 `启动统计服务.bat`；结束时可用 `停止统计服务.bat`。
+Windows 可双击 `启动统计服务.bat`（后台启动、无黑窗）；结束时运行 `停止统计服务.bat`。
 
 浏览器打开：http://127.0.0.1:8765  
 
@@ -88,6 +89,7 @@ Windows 可双击 `启动统计服务.bat`；结束时可用 `停止统计服务
 | 启用时改密码 | 设置面板内可改（仅当前进程有效，重启后以启动参数为准） |
 | 强制关闭 | `python server.py --no-auth`（与 `--password` 同时给出时以此为准） |
 | 会话 | 登录成功后下发 HttpOnly Cookie，约 30 天有效 |
+| 防暴力破解 | 同一 IP 登录连续失败 10 次后锁定 5 分钟 |
 
 > 对外暴露（局域网 / 公网）时建议启用 `--password` 强口令；本工具不是专业鉴权网关，必要时再套一层反向代理 TLS / 防火墙 / IP 白名单。
 
@@ -133,7 +135,10 @@ Windows 可双击 `启动统计服务.bat`；结束时可用 `停止统计服务
 | GET | `/login` | 登录页（未启用登录时跳转 `/`） |
 | POST | `/api/login` | 登录。JSON：`{"password":"..."}`；成功下发 Cookie |
 | POST | `/api/logout` | 注销当前会话 |
+| POST | `/api/password` | 修改访问密码（启用登录后可用；仅当前进程有效） |
 | GET | `/api/auth` | 当前鉴权开关与是否已登录 |
+| GET | `/api/settings` | 读取服务端设置（模型单价等） |
+| POST | `/api/settings` | 保存设置。JSON：`{"costPrices":{"default":{...},"models":{...}}}` |
 | GET | `/api/overview?range=` | 聚合统计。`range`: `today` \| `7` \| `14` \| `30` \| `90` \| `all`（别名 `/api/usage`） |
 | GET | `/api/day-hourly?date=` | 某日 24 小时分模型（日历联动） |
 | GET | `/api/days-hourly?dates=` | 多日合并小时分布，`dates` 为逗号分隔日期（Shift 多选） |
@@ -142,6 +147,8 @@ Windows 可双击 `启动统计服务.bat`；结束时可用 `停止统计服务
 | GET | `/api/health` | 健康检查（别名 `/api/status`） |
 | GET | `/api/quota` | 可选：读本机 cookie 查询官方周配额 |
 | GET | `/api/refresh` | 清空聚合缓存与全量 items 内存缓存 |
+
+`/api/overview`、`/api/day-hourly`、`/api/days-hourly`、`/api/session`、`/api/export.csv` 均支持可选的 `providers` / `models` 查询参数（逗号分隔，用于全站筛选），以及 `/api/overview?range=all` 返回的 `all_time`（历史累计，不受 `range` 影响，供「历史累计」卡片）。
 
 `/api/overview` 响应中还包含 `weekday_hour`（周几 × 小时，界面「活跃模式」已渲染）、`by_provider`（Provider 排行）、`composition`（Token 构成）、`activity`（活跃 / 连续天数）、`trend`（环比）与 `totals` 中的时长 / 工具调用字段，可供二次开发使用。
 
@@ -153,8 +160,10 @@ Windows 可双击 `启动统计服务.bat`；结束时可用 `停止统计服务
 ├── index.html          # 看板入口
 ├── css/style.css
 ├── js/app.js
-├── 启动统计服务.bat     # Windows 一键启动
-├── 停止统计服务.bat     # Windows 停止占用 8765 的服务
+├── 启动统计服务.bat     # Windows 后台启动（无黑窗，日志写 server.log / server.err.log）
+├── 停止统计服务.bat     # Windows 停止后台服务
+├── data/               # 运行期生成：archive.db 归档库（不入库）
+├── settings.json       # 运行期生成：模型单价等设置（不入库）
 ├── LICENSE
 └── README.md
 ```
@@ -177,7 +186,7 @@ Windows 可双击 `启动统计服务.bat`；结束时可用 `停止统计服务
 可能来自不同入口或客户端阶段：`mimo-flash` / `mimo-pro` 是 Smart 自动路由结果；`mimo-x-flash-preview` / `mimo-x-pro-preview` 是常规 flash / pro；`mimo-auto` 是旧版 mimocode CLI 模型。服务按数据源原样展示，不会自动合并。
 
 **「今天」切「全部」有点慢**  
-首次会扫一次库并常驻内存（约 180 秒）；之后各时间范围切换通常只有几十毫秒。可点「刷新」强制重建缓存。
+只有第一次启动会全量扫一遍库并建立水位线，之后都是增量扫描（只读新增 / 被改写的行），结果在内存里缓存约 180 秒，各时间范围切换通常只有几十毫秒。可点「刷新」强制重建缓存。
 
 **自动刷新会不会很耗性能？**  
 基本不耗。默认每 15 秒请求一次本机聚合接口，服务端有约 180 秒缓存，通常只是读缓存 JSON，不会每次重扫数据库；页面切到后台会自动暂停轮询。若仍想省电，可点「在线」暂停，或只按 `R` 手动刷新。
