@@ -495,12 +495,14 @@ def _load_session_meta() -> Dict[str, Any]:
     conn = open_db()
     try:
         c = conn.cursor()
-        c.execute("SELECT id, title, directory, project_id FROM session")
+        c.execute("SELECT id, title, directory, project_id, time_created, time_updated FROM session")
         sessions = {
             r["id"]: {
                 "title": (r["title"] or "").strip(),
                 "directory": r["directory"] or "",
                 "project_id": r["project_id"] or "",
+                "created": int(r["time_created"] or 0),
+                "updated": int(r["time_updated"] or 0),
             }
             for r in c.fetchall()
         }
@@ -533,6 +535,296 @@ def _parse_message_rows(rows) -> List[Dict[str, Any]]:
             }
         )
     return items
+
+
+# ── 归档库：统计口径永久留存（不含任何会话内容） ────────────────────────────
+# 客户端删除会话时 mimocode.db 里的行会一并消失，实时统计随之缩水。归档库
+# 只落统计实际用到的字段（token 计数 / 模型 / 耗时 / 派生速度），不存消息
+# 正文；写入按 message id upsert、只增不删。出数时按 id 合并「归档 ∪ 当前
+# 库」，同 id 以当前库为准。
+
+ARCHIVE_FILE = FRONTEND_ROOT / "archive.db"
+_ARCHIVE_LOCK = threading.RLock()  # 可重入：archive_sync 持锁后会经 _arch_db() 回到 init_archive
+_ARCH_READY = False
+_ARCH_FP_LOADED = False
+_ARCH_FP: Dict[str, str] = {}
+
+
+def _arch_db() -> sqlite3.Connection:
+    init_archive()
+    conn = sqlite3.connect(str(ARCHIVE_FILE), timeout=8)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_archive() -> None:
+    global _ARCH_READY
+    if _ARCH_READY:
+        return
+    with _ARCHIVE_LOCK:
+        if _ARCH_READY:
+            return
+        conn = sqlite3.connect(str(ARCHIVE_FILE), timeout=8)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS turn (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    ts INTEGER NOT NULL DEFAULT 0,
+                    input INTEGER NOT NULL DEFAULT 0,
+                    output INTEGER NOT NULL DEFAULT 0,
+                    reasoning INTEGER NOT NULL DEFAULT 0,
+                    cache_read INTEGER NOT NULL DEFAULT 0,
+                    cache_write INTEGER NOT NULL DEFAULT 0,
+                    total INTEGER NOT NULL DEFAULT 0,
+                    model TEXT NOT NULL DEFAULT 'unknown',
+                    provider TEXT NOT NULL DEFAULT 'unknown',
+                    finish TEXT NOT NULL DEFAULT '',
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    ttft_ms INTEGER NOT NULL DEFAULT 0,
+                    gen_ms INTEGER NOT NULL DEFAULT 0,
+                    speed REAL NOT NULL DEFAULT 0,
+                    thru REAL NOT NULL DEFAULT 0,
+                    fp TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_turn_ts ON turn(ts);
+                CREATE INDEX IF NOT EXISTS idx_turn_sess ON turn(session_id);
+                CREATE TABLE IF NOT EXISTS session_meta (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    directory TEXT NOT NULL DEFAULT '',
+                    project_name TEXT NOT NULL DEFAULT '',
+                    created INTEGER NOT NULL DEFAULT 0,
+                    updated INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        _ARCH_READY = True
+
+
+def _turn_fingerprint(it: Dict[str, Any]) -> str:
+    """统计行内容指纹，用于跳过未变化的行，避免每次全量重写。"""
+    vals = (
+        it.get("session_id") or "",
+        it.get("time") or 0,
+        it.get("input") or 0,
+        it.get("output") or 0,
+        it.get("reasoning") or 0,
+        it.get("cache_read") or 0,
+        it.get("cache_write") or 0,
+        it.get("total") or 0,
+        it.get("model") or "unknown",
+        it.get("provider") or "unknown",
+        it.get("finish") or "",
+        it.get("duration") or 0,
+        it.get("ttft") or 0,
+        it.get("gen_ms") or 0,
+        it.get("speed") or 0,
+        it.get("thru") or 0,
+    )
+    return "|".join(str(v) for v in vals)
+
+
+def archive_sync(items: List[Dict[str, Any]], meta: Optional[Dict[str, Any]] = None) -> None:
+    """把本轮扫描到的统计行落入归档库；只写新增/变化行，从不删除。"""
+    global _ARCH_FP, _ARCH_FP_LOADED
+    try:
+        with _ARCHIVE_LOCK:
+            conn = _arch_db()
+            try:
+                cur = conn.cursor()
+                if not _ARCH_FP_LOADED:
+                    _ARCH_FP = {r["id"]: (r["fp"] or "") for r in cur.execute("SELECT id, fp FROM turn")}
+                    _ARCH_FP_LOADED = True
+
+                rows = []
+                for it in items:
+                    tid = it.get("id") or ""
+                    if not tid:
+                        continue
+                    fp = _turn_fingerprint(it)
+                    if _ARCH_FP.get(tid) == fp:
+                        continue
+                    _ARCH_FP[tid] = fp
+                    rows.append((
+                        tid,
+                        it.get("session_id") or "",
+                        int(it.get("time") or 0),
+                        int(it.get("input") or 0),
+                        int(it.get("output") or 0),
+                        int(it.get("reasoning") or 0),
+                        int(it.get("cache_read") or 0),
+                        int(it.get("cache_write") or 0),
+                        int(it.get("total") or 0),
+                        it.get("model") or "unknown",
+                        it.get("provider") or "unknown",
+                        it.get("finish") or "",
+                        int(it.get("duration") or 0),
+                        int(it.get("ttft") or 0),
+                        int(it.get("gen_ms") or 0),
+                        float(it.get("speed") or 0),
+                        float(it.get("thru") or 0),
+                        fp,
+                    ))
+                if rows:
+                    cur.executemany(
+                        """
+                        INSERT INTO turn (
+                            id, session_id, ts, input, output, reasoning, cache_read, cache_write,
+                            total, model, provider, finish, duration_ms, ttft_ms, gen_ms, speed, thru, fp
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            session_id=excluded.session_id, ts=excluded.ts, input=excluded.input,
+                            output=excluded.output, reasoning=excluded.reasoning,
+                            cache_read=excluded.cache_read, cache_write=excluded.cache_write,
+                            total=excluded.total, model=excluded.model, provider=excluded.provider,
+                            finish=excluded.finish, duration_ms=excluded.duration_ms,
+                            ttft_ms=excluded.ttft_ms, gen_ms=excluded.gen_ms, speed=excluded.speed,
+                            thru=excluded.thru, fp=excluded.fp
+                        """,
+                        rows,
+                    )
+
+                srows = []
+                for sid, sm in ((meta or {}).get("sessions") or {}).items():
+                    if not sid:
+                        continue
+                    directory = sm.get("directory") or ""
+                    if directory:
+                        pname = os.path.basename(directory.rstrip("/\\")) or directory
+                    else:
+                        pname = "(未分配目录)"
+                    srows.append((
+                        sid,
+                        sm.get("title") or "",
+                        directory,
+                        pname,
+                        int(sm.get("created") or 0),
+                        int(sm.get("updated") or 0),
+                    ))
+                if srows:
+                    cur.executemany(
+                        """
+                        INSERT INTO session_meta (id, title, directory, project_name, created, updated)
+                        VALUES (?,?,?,?,?,?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            title=excluded.title, directory=excluded.directory,
+                            project_name=excluded.project_name, created=excluded.created,
+                            updated=excluded.updated
+                        """,
+                        srows,
+                    )
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+    except Exception as e:
+        print(f"[archive] 写入失败（统计仍可用，仅本次未归档）: {e}")
+
+
+def load_archive_items() -> List[Dict[str, Any]]:
+    """归档库全量统计行（含会话元信息），供与当前库合并。"""
+    try:
+        conn = _arch_db()
+    except Exception:
+        return []
+    try:
+        rows = conn.execute(
+            """
+            SELECT t.id, t.session_id, t.ts, t.input, t.output, t.reasoning, t.cache_read,
+                   t.cache_write, t.total, t.model, t.provider, t.finish, t.duration_ms,
+                   t.ttft_ms, t.gen_ms, t.speed, t.thru,
+                   m.title, m.directory, m.project_name
+            FROM turn t LEFT JOIN session_meta m ON m.id = t.session_id
+            """
+        ).fetchall()
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+    items: List[Dict[str, Any]] = []
+    for r in rows:
+        sid = r["session_id"] or ""
+        title = (r["title"] or "").strip()
+        items.append({
+            "id": r["id"],
+            "session_id": sid,
+            "title": title or sid[:16],
+            "directory": r["directory"] or "",
+            "project_name": r["project_name"] or "(未分配目录)",
+            "time": int(r["ts"] or 0),
+            "input": int(r["input"] or 0),
+            "output": int(r["output"] or 0),
+            "reasoning": int(r["reasoning"] or 0),
+            "cache_read": int(r["cache_read"] or 0),
+            "cache_write": int(r["cache_write"] or 0),
+            "total": int(r["total"] or 0),
+            "model": r["model"] or "unknown",
+            "provider": r["provider"] or "unknown",
+            "finish": r["finish"] or "",
+            "duration": int(r["duration_ms"] or 0),
+            "msg_time": int(r["ts"] or 0),
+            "ttft": int(r["ttft_ms"] or 0),
+            "gen_ms": int(r["gen_ms"] or 0),
+            "speed": float(r["speed"] or 0),
+            "thru": float(r["thru"] or 0),
+        })
+    return items
+
+
+def session_meta_lookup(session_id: str) -> Optional[Dict[str, Any]]:
+    """会话元信息：优先当前库；会话已被删除时回退归档库。"""
+    try:
+        conn = open_db()
+        try:
+            c = conn.cursor()
+            c.execute(
+                "SELECT title, directory, time_created, time_updated FROM session WHERE id = ?",
+                (session_id,),
+            )
+            r = c.fetchone()
+        finally:
+            conn.close()
+        if r:
+            return {
+                "title": (r["title"] or "").strip(),
+                "directory": r["directory"] or "",
+                "created": int(r["time_created"] or 0),
+                "updated": int(r["time_updated"] or 0),
+            }
+    except Exception:
+        pass
+    try:
+        conn = _arch_db()
+        try:
+            c = conn.cursor()
+            c.execute(
+                "SELECT title, directory, created, updated FROM session_meta WHERE id = ?",
+                (session_id,),
+            )
+            r = c.fetchone()
+        finally:
+            conn.close()
+        if r:
+            return {
+                "title": (r["title"] or "").strip(),
+                "directory": r["directory"] or "",
+                "created": int(r["created"] or 0),
+                "updated": int(r["updated"] or 0),
+            }
+    except Exception:
+        pass
+    return None
 
 
 def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
@@ -586,6 +878,7 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
             pname = "(未分配目录)"
         items.append(
             {
+                "id": r["id"],
                 "session_id": sid,
                 "title": smeta.get("title") or sid[:16],
                 "directory": directory,
@@ -594,7 +887,15 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
                 **parsed,
             }
         )
-    items.sort(key=lambda x: x["time"])
+    archive_sync(items, meta)
+    merged: Dict[str, Any] = {}
+    for it in load_archive_items():
+        iid = it.get("id") or ""
+        if iid:
+            merged[iid] = it
+    for it in items:
+        merged[it["id"]] = it  # 当前库同 id 覆盖归档（更新过的行）
+    items = sorted(merged.values(), key=lambda x: x["time"])
     _FULL_ITEMS = items
     _FULL_META = meta
     _FULL_ITEMS_AT = now
@@ -1464,21 +1765,9 @@ def session_detail(session_id: str, providers: Optional[set] = None, models: Opt
     if hit is not None:
         return hit
 
-    conn = open_db()
-    try:
-        c = conn.cursor()
-        c.execute(
-            "SELECT title, directory, time_created, time_updated FROM session WHERE id = ?",
-            (session_id,),
-        )
-        meta = c.fetchone()
-        c.execute(
-            "SELECT id, data, time_created FROM message WHERE session_id = ? ORDER BY time_created ASC",
-            (session_id,),
-        )
-        rows = c.fetchall()
-    finally:
-        conn.close()
+    meta = session_meta_lookup(session_id)
+    rows = [it for it in load_full_items() if it["session_id"] == session_id]
+    rows.sort(key=lambda x: x["time"])
 
     turns = []
     totals = {
@@ -1490,24 +1779,20 @@ def session_detail(session_id: str, providers: Optional[set] = None, models: Opt
         "cache_write": 0,
         "turns": 0,
     }
-    models: Dict[str, Dict[str, int]] = defaultdict(lambda: {
+    model_acc: Dict[str, Dict[str, int]] = defaultdict(lambda: {
         "tokens": 0, "turns": 0, "input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0,
     })
-    providers: Dict[str, Dict[str, int]] = defaultdict(lambda: {
+    provider_acc: Dict[str, Dict[str, int]] = defaultdict(lambda: {
         "tokens": 0, "turns": 0, "input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0,
     })
     sess_ttft: List[int] = []
     sess_speed: List[float] = []
     sess_thru: List[float] = []
 
-    for r in rows:
-        parsed = parse_tokens(r["data"])
-        if not parsed:
-            continue
+    for parsed in rows:
         if not item_match(parsed, providers, models):
             continue
-        attach_speed(r["id"], parsed)
-        tc = parsed["msg_time"] or int(r["time_created"] or 0)
+        tc = parsed["time"]
         if parsed.get("ttft", 0) > 0:
             sess_ttft.append(parsed["ttft"])
         if parsed.get("speed", 0) > 0:
@@ -1521,7 +1806,7 @@ def session_detail(session_id: str, providers: Optional[set] = None, models: Opt
         totals["cache_read"] += parsed["cache_read"]
         totals["cache_write"] += parsed["cache_write"]
         totals["turns"] += 1
-        st = models[parsed["model"]]
+        st = model_acc[parsed["model"]]
         st["tokens"] += parsed["total"]
         st["turns"] += 1
         st["input"] += parsed["input"]
@@ -1529,7 +1814,7 @@ def session_detail(session_id: str, providers: Optional[set] = None, models: Opt
         st["reasoning"] += parsed["reasoning"]
         st["cache_read"] += parsed["cache_read"]
         st["cache_write"] += parsed["cache_write"]
-        pv = providers[parsed.get("provider") or "unknown"]
+        pv = provider_acc[parsed.get("provider") or "unknown"]
         pv["tokens"] += parsed["total"]
         pv["turns"] += 1
         pv["input"] += parsed["input"]
@@ -1556,11 +1841,11 @@ def session_detail(session_id: str, providers: Optional[set] = None, models: Opt
     result = {
         "ok": True,
         "id": session_id,
-        "title": (meta["title"] if meta else "") or session_id,
-        "directory": meta["directory"] if meta else "",
-        "project_name": os.path.basename((meta["directory"] if meta else "").rstrip("/\\")) or "(未分配目录)",
-        "created": int(meta["time_created"]) if meta else 0,
-        "updated": int(meta["time_updated"]) if meta else 0,
+        "title": (meta or {}).get("title") or session_id,
+        "directory": (meta or {}).get("directory") or "",
+        "project_name": os.path.basename(((meta or {}).get("directory") or "").rstrip("/\\")) or "(未分配目录)",
+        "created": int((meta or {}).get("created") or 0),
+        "updated": int((meta or {}).get("updated") or 0),
         "totals": {
             **totals,
             "fmt": format_token_lx(totals["tokens"]),
@@ -1573,11 +1858,11 @@ def session_detail(session_id: str, providers: Optional[set] = None, models: Opt
         },
         "models": [
             pack_mstat(mid, st, totals["tokens"])
-            for mid, st in sorted(models.items(), key=lambda x: -x[1]["tokens"])
+            for mid, st in sorted(model_acc.items(), key=lambda x: -x[1]["tokens"])
         ],
         "providers": [
             pack_mstat(pid, st, totals["tokens"])
-            for pid, st in sorted(providers.items(), key=lambda x: -x[1]["tokens"])
+            for pid, st in sorted(provider_acc.items(), key=lambda x: -x[1]["tokens"])
         ],
         "turns": turns[-200:],
     }
@@ -1597,34 +1882,12 @@ def get_day_hourly(date_str: str, providers: Optional[set] = None, models: Optio
         return {"ok": False, "error": "bad date"}
     start = int(day.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
     end = start + 86400 * 1000
-    # 只查当天消息，避免每次全库扫描
-    items: List[Dict[str, Any]] = []
-    conn = open_db()
-    try:
-        c = conn.cursor()
-        c.execute(
-            "SELECT data, time_created FROM message WHERE time_created >= ? AND time_created < ?",
-            (start, end),
-        )
-        for raw, tcreated in c.fetchall():
-            parsed = parse_tokens(raw)
-            if not parsed:
-                continue
-            if not item_match(parsed, providers, models):
-                continue
-            tc = parsed["msg_time"] or int(tcreated or 0)
-            if tc < start or tc >= end:
-                continue
-            items.append({
-                "session_id": "",
-                "title": "",
-                "directory": "",
-                "project_name": "",
-                "time": tc,
-                **parsed,
-            })
-    finally:
-        conn.close()
+    # 取当天统计行；load_full_items 已合并「归档 ∪ 当前库」，被删会话仍计入
+    items: List[Dict[str, Any]] = [
+        it
+        for it in load_full_items()
+        if start <= it["time"] < end and item_match(it, providers, models)
+    ]
 
     hour_tokens = [0] * 24
     hour_turns = [0] * 24
@@ -2026,53 +2289,37 @@ def get_days_hourly(dates: List[str], providers: Optional[set] = None, models: O
     day_speed: List[float] = []
     day_thru: List[float] = []
 
+    want_days = set()
     for ds in dates[:32]:  # 防过多
         try:
-            day = datetime.strptime(ds, "%Y-%m-%d")
+            datetime.strptime(ds, "%Y-%m-%d")
         except ValueError:
             continue
-        start = int(day.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
-        end = start + 86400 * 1000
-        conn = open_db()
-        try:
-            c = conn.cursor()
-            c.execute(
-                "SELECT id, data, time_created FROM message WHERE time_created >= ? AND time_created < ?",
-                (start, end),
-            )
-            for r in c.fetchall():
-                parsed = parse_tokens(r["data"])
-                if not parsed:
-                    continue
-                if not item_match(parsed, providers, models):
-                    continue
-                tc = parsed["msg_time"] or int(r["time_created"] or 0)
-                if tc < start or tc >= end:
-                    continue
-                attach_speed(r["id"], parsed)
-                it = {
-                    "time": tc,
-                    **parsed,
-                }
-                if it.get("ttft", 0) > 0:
-                    day_ttft.append(it["ttft"])
-                if it.get("speed", 0) > 0:
-                    day_speed.append(it["speed"])
-                if it.get("thru", 0) > 0:
-                    day_thru.append(it["thru"])
-                h = datetime.fromtimestamp(tc / 1000).hour
-                hour_tokens[h] += it["total"]
-                hour_turns[h] += 1
-                bump_mstat(hour_models[h][it["model"]], it, it["total"])
-                bump_mstat(day_model_tot[it["model"]], it, it["total"])
-                total += it["total"]
-                turns_n += 1
-                t_in += it["input"]
-                t_out += it["output"] + it["reasoning"]
-                t_cr += it["cache_read"]
-                t_cw += it["cache_write"]
-        finally:
-            conn.close()
+        want_days.add(ds)
+
+    # load_full_items 已合并「归档 ∪ 当前库」，被删会话仍计入
+    for it in load_full_items():
+        if day_key(it["time"]) not in want_days:
+            continue
+        if not item_match(it, providers, models):
+            continue
+        if it.get("ttft", 0) > 0:
+            day_ttft.append(it["ttft"])
+        if it.get("speed", 0) > 0:
+            day_speed.append(it["speed"])
+        if it.get("thru", 0) > 0:
+            day_thru.append(it["thru"])
+        h = datetime.fromtimestamp(it["time"] / 1000).hour
+        hour_tokens[h] += it["total"]
+        hour_turns[h] += 1
+        bump_mstat(hour_models[h][it["model"]], it, it["total"])
+        bump_mstat(day_model_tot[it["model"]], it, it["total"])
+        total += it["total"]
+        turns_n += 1
+        t_in += it["input"]
+        t_out += it["output"] + it["reasoning"]
+        t_cr += it["cache_read"]
+        t_cw += it["cache_write"]
 
     model_tot: Dict[str, int] = defaultdict(int)
     for st_list in hour_models:
@@ -2777,6 +3024,8 @@ def main() -> None:
         for cand in db_search_candidates():
             print(f"    - {cand}")
     print(f"  前端   : {FRONTEND_ROOT / 'index.html'}")
+    print(f"  归档   : {ARCHIVE_FILE}（统计口径永久留存，不含会话内容）")
+    init_archive()
     print(f"  地址   : http://{args.host}:{args.port}/")
     if AUTH_ENABLED:
         print(f"  登录   : 已启用（{os.environ.get('MIMO_STATS_PASSWORD') and '环境变量' or '--password'}）")
