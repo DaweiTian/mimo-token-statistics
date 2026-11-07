@@ -2,7 +2,7 @@
 
 本地 **Xiaomi MiMo Desktop** 的 Token 用量统计看板。
 
-纯 Python 标准库后端 + 静态前端，**零第三方依赖**，拷贝即跑。只读解析本机 `mimocode.db`，不调用小米 API，不上传任何数据。
+纯 Python 标准库后端 + 静态前端，**零第三方依赖**，拷贝即跑。只读解析本机 `mimocode.db`，统计口径永久归档进 `data/archive.db`，不调用小米 API，不上传任何数据。
 
 ```
 每日贡献热力图  ·  24h 分模型堆叠  ·  模型/项目/Provider/会话用量  ·  Token 构成  ·  洞察卡片  ·  CSV 导出
@@ -96,7 +96,7 @@ Windows 可双击 `启动统计服务.bat`（后台启动、无黑窗）；结�
 
 ## 统计口径
 
-数据仅来自本机 `mimocode.db`，解析 **assistant** 消息中的 `tokens` 字段；统计过程不调用小米 API，数据库以只读方式打开（`mode=ro`）。
+数据来自本机 `mimocode.db` 与 `data/archive.db` 的并集（见下「归档库」），解析 **assistant** 消息中的 `tokens` 字段；统计过程不调用小米 API，源库以只读方式打开（`mode=ro`）。
 
 **归档库**：客户端删除会话时 `mimocode.db` 里的行会一并消失，实时统计会跟着缩水。因此服务会把每条统计行按 message id upsert 进 `data/archive.db`（只增不删），出数时合并「归档 ∪ 当前库」。归档表**只存统计口径字段**（token 计数 / 模型 / Provider / 耗时与派生速度，以及会话标题与目录），**不存任何消息正文**。
 

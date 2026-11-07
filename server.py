@@ -2643,6 +2643,25 @@ def get_user_quota() -> Dict[str, Any]:
     return {"ok": False, "reason": "failed", "percent": None, "resetDate": None}
 
 
+def archive_counts() -> Tuple[Optional[int], Optional[int]]:
+    """归档库累计口径：统计行数、会话数。
+
+    归档只增不删，当前库删会话不会让这两个数缩水，用作看板底部的数据规模。
+    """
+    try:
+        conn = _arch_db()
+    except Exception:
+        return None, None
+    try:
+        turns = conn.execute("SELECT COUNT(*) FROM turn").fetchone()[0]
+        sessions = conn.execute("SELECT COUNT(*) FROM session_meta").fetchone()[0]
+        return turns, sessions
+    except Exception:
+        return None, None
+    finally:
+        conn.close()
+
+
 def health_status() -> Dict[str, Any]:
     global MIMO_DB_PATH
     if not MIMO_DB_PATH.is_file():
@@ -2665,6 +2684,7 @@ def health_status() -> Dict[str, Any]:
                 conn.close()
         except Exception as e:
             err = str(e)
+    arch_turns, arch_sessions = archive_counts()
     return {
         "ok": exists and err is None,
         "db_path": str(MIMO_DB_PATH),
@@ -2674,6 +2694,8 @@ def health_status() -> Dict[str, Any]:
         "db_size_fmt": format_token_lx(size) if size else "0",
         "messages": msg_count,
         "sessions": sess_count,
+        "arch_turns": arch_turns,
+        "arch_sessions": arch_sessions,
         "error": err,
         "time": int(time.time() * 1000),
     }

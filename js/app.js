@@ -332,8 +332,8 @@
     try {
       const h = await fetchJSON("/api/health");
       const dbEl = $("#footer-db");
-      if (h.ok && dbEl) {
-        dbEl.textContent = `DB ${exact(h.messages)} 条消息 · ${exact(h.sessions)} 个会话`;
+      if (dbEl && h.arch_turns != null) {
+        dbEl.textContent = `累计 ${exact(h.arch_turns)} 条请求 · ${exact(h.arch_sessions)} 个会话`;
       }
     } catch (_) {}
   }
@@ -2233,7 +2233,7 @@
     localStorage.setItem("mimo-ts-refresh", String(n));
     if (state.autoRefresh) startAutoRefresh();
     const foot = $("#footer-meta");
-    if (foot) foot.textContent = `数据来自本机 mimocode.db · 自动刷新 ${n}s`;
+    if (foot) foot.textContent = `数据来自归档 ∪ 本机 mimocode.db · 自动刷新 ${n}s`;
     const pill = $("#live-pill");
     if (pill) pill.title = state.autoRefresh ? `在线 · ${n} 秒自动刷新` : "已暂停";
   }

@@ -390,7 +390,7 @@
       <section class="insight-grid" id="insight-grid"></section>
 
       <footer class="footer">
-        <span id="footer-meta">数据来自本机 mimocode.db · 自动刷新 15s</span>
+        <span id="footer-meta">数据来自归档 ∪ 本机 mimocode.db · 自动刷新 15s</span>
         <span class="footer-sep">·</span>
         <span id="footer-time">—</span>
         <span class="footer-sep">·</span>
@@ -555,7 +555,8 @@
           <p class="set-card-sub">统计口径与来源</p>
         </div>
         <ul class="info-pop-list set-info-list">
-          <li>数据仅来自本机 <code>mimocode.db</code>（自动探测 MiMoCode 数据目录，如 <code>%MIMOCODE_HOME%\data</code> 与 <code>~/.local/share/mimocode</code>），解析 assistant 消息中的 <code>tokens</code> 字段；统计过程不调用小米 API。</li>
+          <li>数据来自本机 <code>mimocode.db</code>（自动探测 MiMoCode 数据目录，如 <code>%MIMOCODE_HOME%\data</code> 与 <code>~/.local/share/mimocode</code>）与本地归档库 <code>data/archive.db</code> 的并集，解析 assistant 消息中的 <code>tokens</code> 字段；统计过程不调用小米 API。</li>
+          <li>客户端删除会话会让 <code>mimocode.db</code> 的行消失、统计缩水；因此统计行会按 message id 只增不删地落入 <code>data/archive.db</code>，出数时合并「归档 ∪ 当前库」，历史累计不会因删除会话而变小。归档只存统计口径字段（token 计数 / 模型 / Provider / 耗时等）与会话标题、目录，<strong>不存消息正文</strong>；底部「累计 N 条请求 · M 个会话」按归档库计数。</li>
           <li>在线时按设定间隔自动刷新（默认 15 秒，可在设置中调整；页面切到后台会暂停）；也可点「在线」暂停，或按 <code>R</code> 立即刷新。</li>
           <li><code>mimo-flash</code> / <code>mimo-pro</code>：桌面端 <strong>Smart</strong> 入口自动路由后的具体模型；<code>mimo-x-flash-preview</code> / <code>mimo-x-pro-preview</code>：未走 Smart 路由的常规 flash / pro；<code>mimo-auto</code>：旧版 mimocode CLI 的模型 ID。</li>
           <li>不同入口的模型 ID 会按数据源原样并列展示，不自动合并。</li>
