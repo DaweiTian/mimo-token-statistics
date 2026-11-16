@@ -11,7 +11,8 @@ Xiaomi MiMo Token Statistics
 
 用法:
   python server.py
-  python server.py --port 8765 --host 0.0.0.0 --password 强口令
+  python server.py --port 8765 --password 强口令          # 默认仅本机 127.0.0.1
+  python server.py --host 0.0.0.0 --password 强口令      # 需要局域网访问时
   python server.py --no-auth
 """
 
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import hmac
 import io
 import json
@@ -409,6 +411,7 @@ _FULL_ITEMS: Optional[List[Dict[str, Any]]] = None
 _FULL_META: Optional[Dict[str, Any]] = None
 _FULL_ITEMS_AT = 0.0
 _FULL_ITEMS_TTL = 180.0  # 一次全量扫描后，各时间范围共用内存结果
+_IDLE_EVICT_GRACE = 600.0  # 扫描后若持续无请求超过 TTL+宽限，释放缓存，让常驻服务闲时回到低内存水位
 _SCAN_LOCK = threading.Lock()  # 串行化源库扫描，避免 TTL 到期时的惊群重复扫
 
 # 生成速度可信上限：分片时间戳失真（一次性落库）时算出的 tok/s 会远超真实解码速度
@@ -921,6 +924,33 @@ def load_full_items(force: bool = False) -> List[Dict[str, Any]]:
         _FULL_ITEMS_AT = time.time()
         _ITEMS_GEN += 1  # 派生缓存（aggregate 等）随数据版本整体失效
         return items
+
+
+def _evict_idle_caches() -> None:
+    """空闲一段时间后释放全量 items 与派生缓存；由 main() 启动的守护线程周期调用。
+
+    活跃使用时每次请求最多 180 秒就会重扫并刷新 _FULL_ITEMS_AT，不会被误清；
+    只有持续无请求（超过 TTL + 宽限）才清空，下次访问时按水位线增量重建。
+    """
+    global _FULL_ITEMS, _FULL_META, _FULL_ITEMS_AT
+    while True:
+        time.sleep(60)
+        try:
+            if _FULL_ITEMS is None:
+                continue
+            if time.time() - _FULL_ITEMS_AT < _FULL_ITEMS_TTL + _IDLE_EVICT_GRACE:
+                continue
+            with _SCAN_LOCK:
+                # 等锁期间可能已有请求触发重扫，二次确认后再清
+                if _FULL_ITEMS is None or time.time() - _FULL_ITEMS_AT < _FULL_ITEMS_TTL + _IDLE_EVICT_GRACE:
+                    continue
+                _FULL_ITEMS = None
+                _FULL_META = None
+                _FULL_ITEMS_AT = 0.0
+            cache_clear()
+            gc.collect()
+        except Exception:
+            pass
 
 
 def _scan_items() -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -3203,7 +3233,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     parser = argparse.ArgumentParser(description="Xiaomi MiMo Token Statistics")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--host", type=str, default="0.0.0.0")
+    parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--db", type=str, default=None, help="自定义 mimocode.db 路径")
     parser.add_argument(
         "--password",
@@ -3255,6 +3285,8 @@ def main() -> None:
             pass
     print("  按 Ctrl+C 停止")
     print("=" * 56)
+
+    threading.Thread(target=_evict_idle_caches, name="idle-evict", daemon=True).start()
 
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     try:
