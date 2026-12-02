@@ -150,7 +150,7 @@
           <div class="kpi-meta" id="kpi-active-meta">—</div>
         </article>
         <article class="kpi-card">
-          <div class="kpi-label">首 token</div>
+          <div class="kpi-label" title="发起本轮调用到模型首 token（含思考），含排队与预填充；不含工具执行">首 token</div>
           <div class="kpi-value" id="kpi-ttft">—</div>
           <div class="kpi-meta" id="kpi-ttft-meta">—</div>
         </article>
@@ -563,7 +563,7 @@
           <li>总消耗 = input + output + reasoning + cache.read + cache.write（存在 <code>tokens.total</code> 时优先使用）。</li>
           <li>各处「出」= output + reasoning（推理 token 计入输出，对齐官方控制台口径）；「Token 构成」图仍按 输出 / 推理 分段展示。</li>
           <li>费用估算 = 输入×单价 + (输出+推理)×单价 + 缓存命中×单价 + 缓存写入×输入单价；单价按模型 ID 在设置中单独配置，未配置的模型用默认单价（3 / 6 / 0.025 元/百万 tokens），仅供参考。</li>
-          <li>首 token 时间 = 消息创建到首个流式分片的间隔；生成速度 = (output+reasoning) ÷ 分片流式时长（剔除时间戳失真样本）；吞吐 = (output+reasoning) ÷ 全程耗时，含排队与工具执行，偏保守。</li>
+          <li>首 token = 发起本轮调用到模型首个 token（含思考），含排队与预填充，不含工具执行；「首字（正文）」为到首个正文分片的体感指标。生成速度 = (output+reasoning) ÷ 分片流式时长（剔除时间戳失真样本）；吞吐 = (output+reasoning) ÷ 全程耗时，含排队与工具执行，偏保守。</li>
         </ul>
       </div>
     </div>

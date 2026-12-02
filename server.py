@@ -419,9 +419,11 @@ SPEED_MAX_TOK_S = 300.0
 
 
 def load_part_spans_for(message_ids: List[str]) -> Dict[str, Dict[str, int]]:
-    """按需取指定消息的流式分片时间：message_id -> {first_ts, gen_ms}。
+    """按需取指定消息的流式分片时间：message_id -> {first_ts, first_text_ts, gen_ms}。
 
-    first_ts：首个非 synthetic 内容分片（reasoning/text/tool）的创建时间，用于估算首 token 时间；
+    first_ts：首个非 synthetic 生成分片（reasoning/text）的创建时间，用于首 token 时间。
+              不含 tool——tool 分片是工具开始执行，不是模型出字。
+    first_text_ts：首个非 synthetic text 分片的创建时间，用于「首字（正文）」体感指标。
     gen_ms：reasoning/text 分片 (updated-created) 之和，用于估算纯生成速度。
     只查本次扫描到的消息，避免整表扫 part。
     """
@@ -466,10 +468,13 @@ def load_part_spans_for(message_ids: List[str]) -> Dict[str, Dict[str, int]]:
             for msg_id, tc, tu, ptype, syn in raw_rows:
                 if syn or not msg_id or not tc:
                     continue
-                sp = spans.setdefault(msg_id, {"first_ts": 0, "gen_ms": 0})
-                if ptype in ("reasoning", "text", "tool"):
+                sp = spans.setdefault(msg_id, {"first_ts": 0, "first_text_ts": 0, "gen_ms": 0})
+                if ptype in ("reasoning", "text"):
                     if not sp["first_ts"] or tc < sp["first_ts"]:
                         sp["first_ts"] = tc
+                if ptype == "text":
+                    if not sp["first_text_ts"] or tc < sp["first_text_ts"]:
+                        sp["first_text_ts"] = tc
                 if ptype in ("reasoning", "text") and tu and tu > tc:
                     sp["gen_ms"] += tu - tc
     finally:
@@ -482,9 +487,11 @@ def attach_speed(
     parsed: Dict[str, Any],
     span: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
-    """为消息补充 ttft / gen_ms / speed / thru 字段并写回 parsed。
+    """为消息补充 ttft / ttft_text / gen_ms / speed / thru 字段并写回 parsed。
 
-    ttft：首个分片时间 − 消息创建（毫秒，0=不可用）；
+    ttft：首个生成分片（reasoning/text）− 消息创建（毫秒，0=不可用）；
+         即「发起本轮调用 → 模型首 token」，含排队与预填充，thinking 计为首 token。
+    ttft_text：首个正文分片 − 消息创建（毫秒，0=无正文或不可用），体感「首字」。
     speed：(output+reasoning) ÷ 生成活跃时长（tok/s，仅保留可信样本，0=不可用）；
     thru：(output+reasoning) ÷ 全程耗时（tok/s，含排队/预填充/工具执行）。
     span 来自 load_part_spans_for()，缺省视为该消息没有分片时间。
@@ -494,13 +501,19 @@ def attach_speed(
     created = int(parsed.get("msg_time") or 0)
     span = span or {}
     first_ts = int(span.get("first_ts") or 0)
+    first_text_ts = int(span.get("first_text_ts") or 0)
     gen_ms = int(span.get("gen_ms") or 0)
 
-    ttft = 0
-    if first_ts and created and first_ts >= created:
-        ttft = first_ts - created
-        if duration and ttft > duration:
-            ttft = 0
+    def _wait(ts: int) -> int:
+        if not ts or not created or ts < created:
+            return 0
+        w = ts - created
+        if duration and w > duration:
+            return 0
+        return w
+
+    ttft = _wait(first_ts)
+    ttft_text = _wait(first_text_ts)
 
     thru = round(gen_tokens / duration * 1000, 1) if duration > 0 and gen_tokens > 0 else 0.0
     speed = 0.0
@@ -510,6 +523,7 @@ def attach_speed(
             speed = round(sp, 1)
 
     parsed["ttft"] = ttft
+    parsed["ttft_text"] = ttft_text
     parsed["gen_ms"] = gen_ms
     parsed["speed"] = speed
     parsed["thru"] = thru
@@ -611,6 +625,7 @@ def init_archive() -> None:
                     finish TEXT NOT NULL DEFAULT '',
                     duration_ms INTEGER NOT NULL DEFAULT 0,
                     ttft_ms INTEGER NOT NULL DEFAULT 0,
+                    ttft_text_ms INTEGER NOT NULL DEFAULT 0,
                     gen_ms INTEGER NOT NULL DEFAULT 0,
                     speed REAL NOT NULL DEFAULT 0,
                     thru REAL NOT NULL DEFAULT 0,
@@ -633,6 +648,19 @@ def init_archive() -> None:
                 """
             )
             conn.commit()
+            # 旧库迁移：补「首字（正文）」列；并重置扫描水位线，让历史行重扫回填
+            try:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(turn)")}
+                if "ttft_text_ms" not in cols:
+                    conn.execute(
+                        "ALTER TABLE turn ADD COLUMN ttft_text_ms INTEGER NOT NULL DEFAULT 0"
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sync_state(key, value) VALUES('msg_scan_wm', '0')"
+                    )
+                    conn.commit()
+            except Exception:
+                pass
         finally:
             conn.close()
         _ARCH_READY = True
@@ -654,6 +682,7 @@ def _turn_fingerprint(it: Dict[str, Any]) -> str:
         it.get("finish") or "",
         it.get("duration") or 0,
         it.get("ttft") or 0,
+        it.get("ttft_text") or 0,
         it.get("gen_ms") or 0,
         it.get("speed") or 0,
         it.get("thru") or 0,
@@ -726,6 +755,7 @@ def archive_sync(
                         it.get("finish") or "",
                         int(it.get("duration") or 0),
                         int(it.get("ttft") or 0),
+                        int(it.get("ttft_text") or 0),
                         int(it.get("gen_ms") or 0),
                         float(it.get("speed") or 0),
                         float(it.get("thru") or 0),
@@ -736,15 +766,16 @@ def archive_sync(
                         """
                         INSERT INTO turn (
                             id, session_id, ts, input, output, reasoning, cache_read, cache_write,
-                            total, model, provider, finish, duration_ms, ttft_ms, gen_ms, speed, thru, fp
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            total, model, provider, finish, duration_ms, ttft_ms, ttft_text_ms, gen_ms, speed, thru, fp
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(id) DO UPDATE SET
                             session_id=excluded.session_id, ts=excluded.ts, input=excluded.input,
                             output=excluded.output, reasoning=excluded.reasoning,
                             cache_read=excluded.cache_read, cache_write=excluded.cache_write,
                             total=excluded.total, model=excluded.model, provider=excluded.provider,
                             finish=excluded.finish, duration_ms=excluded.duration_ms,
-                            ttft_ms=excluded.ttft_ms, gen_ms=excluded.gen_ms, speed=excluded.speed,
+                            ttft_ms=excluded.ttft_ms, ttft_text_ms=excluded.ttft_text_ms,
+                            gen_ms=excluded.gen_ms, speed=excluded.speed,
                             thru=excluded.thru, fp=excluded.fp
                         """,
                         rows,
@@ -813,7 +844,7 @@ def load_archive_items() -> List[Dict[str, Any]]:
             """
             SELECT t.id, t.session_id, t.ts, t.input, t.output, t.reasoning, t.cache_read,
                    t.cache_write, t.total, t.model, t.provider, t.finish, t.duration_ms,
-                   t.ttft_ms, t.gen_ms, t.speed, t.thru,
+                   t.ttft_ms, t.ttft_text_ms, t.gen_ms, t.speed, t.thru,
                    m.title, m.directory, m.project_name
             FROM turn t LEFT JOIN session_meta m ON m.id = t.session_id
             """
@@ -846,6 +877,7 @@ def load_archive_items() -> List[Dict[str, Any]]:
             "duration": int(r["duration_ms"] or 0),
             "msg_time": int(r["ts"] or 0),
             "ttft": int(r["ttft_ms"] or 0),
+            "ttft_text": int(r["ttft_text_ms"] or 0),
             "gen_ms": int(r["gen_ms"] or 0),
             "speed": float(r["speed"] or 0),
             "thru": float(r["thru"] or 0),
@@ -1233,6 +1265,7 @@ def aggregate(range_key: str, providers: Optional[set] = None, models: Optional[
     sum_in = sum_out = sum_reason = sum_cr = sum_cw = 0
     all_durations: List[int] = []
     all_ttft: List[int] = []
+    all_ttft_text: List[int] = []
     all_speeds: List[float] = []
     all_thrus: List[float] = []
     model_ttft: Dict[str, List[int]] = defaultdict(list)
@@ -1323,6 +1356,8 @@ def aggregate(range_key: str, providers: Optional[set] = None, models: Optional[
             all_ttft.append(it["ttft"])
             model_ttft[mid].append(it["ttft"])
             pv["ttfts"].append(it["ttft"])
+        if it.get("ttft_text", 0) > 0:
+            all_ttft_text.append(it["ttft_text"])
         if it.get("speed", 0) > 0:
             all_speeds.append(it["speed"])
             model_speeds[mid].append(it["speed"])
@@ -1742,10 +1777,12 @@ def aggregate(range_key: str, providers: Optional[set] = None, models: Optional[
 
     # ── 首 token / 速度分位数 ──
     ttft_sorted = sorted(all_ttft)
+    ttft_text_sorted = sorted(all_ttft_text)
     speed_sorted = sorted(all_speeds)
     thru_sorted = sorted(all_thrus)
     ttft_p50 = percentile(ttft_sorted, 50)
     ttft_p90 = percentile(ttft_sorted, 90)
+    ttft_text_p50 = percentile(ttft_text_sorted, 50)
     speed_p50 = percentile_f(speed_sorted, 50)
     speed_p90 = percentile_f(speed_sorted, 90)
     thru_p50 = percentile_f(thru_sorted, 50)
@@ -1833,6 +1870,9 @@ def aggregate(range_key: str, providers: Optional[set] = None, models: Optional[
             "ttft_p90_ms": ttft_p90,
             "ttft_p90_fmt": format_duration_ms(ttft_p90),
             "ttft_samples": len(ttft_sorted),
+            "ttft_text_p50_ms": ttft_text_p50,
+            "ttft_text_p50_fmt": format_duration_ms(ttft_text_p50),
+            "ttft_text_samples": len(ttft_text_sorted),
             "speed_p50": speed_p50,
             "speed_p50_fmt": format_speed(speed_p50),
             "speed_p90": speed_p90,
@@ -1945,6 +1985,7 @@ def session_detail(session_id: str, providers: Optional[set] = None, models: Opt
         "tokens": 0, "turns": 0, "input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0,
     })
     sess_ttft: List[int] = []
+    sess_ttft_text: List[int] = []
     sess_speed: List[float] = []
     sess_thru: List[float] = []
 
@@ -1954,6 +1995,8 @@ def session_detail(session_id: str, providers: Optional[set] = None, models: Opt
         tc = parsed["time"]
         if parsed.get("ttft", 0) > 0:
             sess_ttft.append(parsed["ttft"])
+        if parsed.get("ttft_text", 0) > 0:
+            sess_ttft_text.append(parsed["ttft_text"])
         if parsed.get("speed", 0) > 0:
             sess_speed.append(parsed["speed"])
         if parsed.get("thru", 0) > 0:
@@ -1991,6 +2034,8 @@ def session_detail(session_id: str, providers: Optional[set] = None, models: Opt
                 "duration_fmt": format_duration_ms(parsed.get("duration", 0)),
                 "ttft": parsed.get("ttft", 0),
                 "ttft_fmt": format_duration_ms(parsed.get("ttft", 0)),
+                "ttft_text": parsed.get("ttft_text", 0),
+                "ttft_text_fmt": format_duration_ms(parsed.get("ttft_text", 0)),
                 "speed": parsed.get("speed", 0.0),
                 "thru": parsed.get("thru", 0.0),
                 **{k: parsed[k] for k in ("input", "output", "reasoning", "cache_read", "cache_write", "total")},
@@ -2011,6 +2056,8 @@ def session_detail(session_id: str, providers: Optional[set] = None, models: Opt
             "cache_hit": cache_hit_rate(totals["cache_read"], totals["cache_write"], totals["input"]),
             "ttft_p50_ms": percentile(sorted(sess_ttft), 50),
             "ttft_p50_fmt": format_duration_ms(percentile(sorted(sess_ttft), 50)),
+            "ttft_text_p50_ms": percentile(sorted(sess_ttft_text), 50),
+            "ttft_text_p50_fmt": format_duration_ms(percentile(sorted(sess_ttft_text), 50)),
             "speed_p50": percentile_f(sorted(sess_speed), 50),
             "speed_p50_fmt": format_speed(percentile_f(sorted(sess_speed), 50)),
             "thru_p50": percentile_f(sorted(sess_thru), 50),

@@ -653,7 +653,9 @@
     set("#kpi-ttft", t.ttft_p50_fmt || "—");
     set(
       "#kpi-ttft-meta",
-      t.ttft_samples ? `p50 · p90 ${t.ttft_p90_fmt} · 样本 ${exact(t.ttft_samples)}` : "暂无分片时间样本"
+      t.ttft_samples
+        ? `p50 · p90 ${t.ttft_p90_fmt} · 正文 ${t.ttft_text_p50_fmt || "—"} · 样本 ${exact(t.ttft_samples)}`
+        : "暂无分片时间样本"
     );
     set("#kpi-speed", t.speed_p50_fmt || "—");
     set(
@@ -861,7 +863,7 @@
           <div class="ss-item"><span class="ss-l">请求</span><span class="ss-v">${exact(payload.turns)}</span></div>
           <div class="ss-item"><span class="ss-l">次均</span><span class="ss-v">${escapeHtml(avg)}</span></div>
           <div class="ss-item"><span class="ss-l">命中率</span><span class="ss-v">${payload.cache_hit ?? 0}%</span></div>
-          ${payload.ttft_p50_fmt ? `<div class="ss-item"><span class="ss-l">首token</span><span class="ss-v">${escapeHtml(payload.ttft_p50_fmt)}</span></div>` : ""}
+          ${payload.ttft_p50_fmt ? `<div class="ss-item" title="发起本轮调用到模型首 token（含思考）；正文 = 到首个正文分片"><span class="ss-l">首token</span><span class="ss-v">${escapeHtml(payload.ttft_p50_fmt)}${payload.ttft_text_p50_fmt ? ` · 正文 ${escapeHtml(payload.ttft_text_p50_fmt)}` : ""}</span></div>` : ""}
           ${payload.speed_p50_fmt ? `<div class="ss-item"><span class="ss-l">生成速度</span><span class="ss-v">${escapeHtml(payload.speed_p50_fmt)}</span></div>` : ""}
         </div>
         <div class="ss-io"><span>入 ${formatTok(payload.input)}</span><span>出 ${formatTok(payload.output)}</span><span>缓存 ${formatTok(payload.cache)}</span></div>`;
@@ -2024,7 +2026,7 @@
             </div>
           </div>
           <div class="dk dk-hit-desktop"><div class="l">命中率</div><div class="v">${t.cache_hit}%</div></div>
-          <div class="dk"><div class="l">首 token</div><div class="v">${t.ttft_p50_fmt || "—"}</div></div>
+          <div class="dk" title="发起本轮调用到模型首 token（含思考）；正文 = 到首个正文分片"><div class="l">首 token</div><div class="v">${t.ttft_p50_fmt || "—"}${t.ttft_text_p50_fmt ? ` <span class="t-dur">正文 ${escapeHtml(t.ttft_text_p50_fmt)}</span>` : ""}</div></div>
           <div class="dk"><div class="l">生成速度</div><div class="v">${t.speed_p50_fmt || "—"}</div></div>
           <div class="dk dk-io-mobile"><div class="l">入 / 出 / 缓存 · 命中率</div>
             <div class="v v-io">
@@ -2090,7 +2092,9 @@
               return `
           <div class="turn-item">
             <div class="t-model">${escapeHtml(t.model)}${
-              t.ttft_fmt && t.ttft_fmt !== "—" ? ` <span class="t-dur" title="首 token">${escapeHtml(t.ttft_fmt)}</span>` : ""
+              t.ttft_fmt && t.ttft_fmt !== "—" ? ` <span class="t-dur" title="首 token（含思考）">${escapeHtml(t.ttft_fmt)}</span>` : ""
+            }${
+              t.ttft_text_fmt && t.ttft_text_fmt !== "—" ? ` <span class="t-dur" title="首字（正文）">${escapeHtml(t.ttft_text_fmt)}</span>` : ""
             }${
               t.speed > 0 ? ` <span class="t-dur" title="生成速度">${fmtSpeed(t.speed)}</span>` : ""
             }${
