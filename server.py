@@ -774,8 +774,10 @@ def archive_sync(
                             cache_read=excluded.cache_read, cache_write=excluded.cache_write,
                             total=excluded.total, model=excluded.model, provider=excluded.provider,
                             finish=excluded.finish, duration_ms=excluded.duration_ms,
-                            ttft_ms=excluded.ttft_ms, ttft_text_ms=excluded.ttft_text_ms,
-                            gen_ms=excluded.gen_ms, speed=excluded.speed,
+                            ttft_ms=CASE WHEN excluded.ttft_ms > 0 THEN excluded.ttft_ms ELSE turn.ttft_ms END,
+                            ttft_text_ms=CASE WHEN excluded.ttft_text_ms > 0 THEN excluded.ttft_text_ms ELSE turn.ttft_text_ms END,
+                            gen_ms=CASE WHEN excluded.gen_ms > 0 THEN excluded.gen_ms ELSE turn.gen_ms END,
+                            speed=excluded.speed,
                             thru=excluded.thru, fp=excluded.fp
                         """,
                         rows,
@@ -1038,6 +1040,8 @@ def _scan_items() -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         parsed = parse_tokens(r["data"])
         if not parsed:
             continue
+        if not parsed.get("msg_time"):
+            parsed["msg_time"] = int(r["time_created"] or 0)
         attach_speed(r["id"], parsed, spans.get(r["id"]))
         tc = parsed["msg_time"] or int(r["time_created"] or 0)
         sid = r["session_id"] or ""
@@ -2494,6 +2498,7 @@ def get_days_hourly(dates: List[str], providers: Optional[set] = None, models: O
     day_model_tot: Dict[str, Dict[str, int]] = defaultdict(new_mstat)
     total = turns_n = t_in = t_out = t_cr = t_cw = 0
     day_ttft: List[int] = []
+    day_ttft_text: List[int] = []
     day_speed: List[float] = []
     day_thru: List[float] = []
 
@@ -2513,6 +2518,8 @@ def get_days_hourly(dates: List[str], providers: Optional[set] = None, models: O
             continue
         if it.get("ttft", 0) > 0:
             day_ttft.append(it["ttft"])
+        if it.get("ttft_text", 0) > 0:
+            day_ttft_text.append(it["ttft_text"])
         if it.get("speed", 0) > 0:
             day_speed.append(it["speed"])
         if it.get("thru", 0) > 0:
@@ -2581,6 +2588,8 @@ def get_days_hourly(dates: List[str], providers: Optional[set] = None, models: O
         "avg_fmt": format_token_lx(total / turns_n) if turns_n else "0",
         "ttft_p50_ms": percentile(sorted(day_ttft), 50),
         "ttft_p50_fmt": format_duration_ms(percentile(sorted(day_ttft), 50)),
+        "ttft_text_p50_ms": percentile(sorted(day_ttft_text), 50),
+        "ttft_text_p50_fmt": format_duration_ms(percentile(sorted(day_ttft_text), 50)),
         "speed_p50": percentile_f(sorted(day_speed), 50),
         "speed_p50_fmt": format_speed(percentile_f(sorted(day_speed), 50)),
         "thru_p50": percentile_f(sorted(day_thru), 50),

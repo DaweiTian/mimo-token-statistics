@@ -4,6 +4,10 @@
 
 纯 Python 标准库后端 + 静态前端，**零第三方依赖**，拷贝即跑。只读解析本机 `mimocode.db`，统计口径永久归档进 `data/archive.db`，不调用小米 API，不上传任何数据。
 
+> **上游来源**：本项目 fork 自 [b0bcx/mimo-token-statistics](https://github.com/b0bcx/mimo-token-statistics)（MIT）。  
+> 在上游基础上做了大量功能性与口径性改动（增量扫描与归档合并、费用估算、首 token / 首字口径、访问控制与安全加固、开机自启等），差异过大，**不再以 PR 形式回流上游**，在此独立维护。  
+> 文档与行为均以**本仓库代码**为准；若你只想要极简原版，请直接使用上游仓库。
+
 ```
 每日贡献热力图  ·  24h 分模型堆叠  ·  模型/项目/Provider/会话用量  ·  Token 构成  ·  洞察卡片  ·  CSV 导出
 ```
@@ -41,9 +45,10 @@
 数据库按以下优先级自动探测，命中即用：
 
 1. `--db` 参数或 `MIMO_DB_PATH` 环境变量指定的完整路径
-2. `$MIMOCODE_HOME/data/mimocode.db`（MiMoCode 数据目录迁移后的新位置，如 `D:\mimocode\data\mimocode.db`）
+2. `$MIMOCODE_HOME/data/mimocode.db` 或 `$MIMOCODE_DATA_DIR/mimocode.db`（MiMoCode 数据目录迁移后的新位置，如 `D:\mimocode\data\mimocode.db`）；也兼容该目录下直接放置的 `mimocode.db`
 3. 各盘符下 `\mimocode\data\mimocode.db`
-4. 旧版位置 `~/.local/share/mimocode/mimocode.db`
+4. 非 Windows：`$XDG_DATA_HOME/mimocode/mimocode.db`
+5. 旧版位置 `~/.local/share/mimocode/mimocode.db`
 
 ## 快速开始
 
@@ -100,7 +105,7 @@ Windows 可双击 `启动统计服务.bat`（后台启动、无黑窗）；结�
 
 数据来自本机 `mimocode.db` 与 `data/archive.db` 的并集（见下「归档库」），解析 **assistant** 消息中的 `tokens` 字段；统计过程不调用小米 API，源库以只读方式打开（`mode=ro`）。
 
-**归档库**：客户端删除会话时 `mimocode.db` 里的行会一并消失，实时统计会跟着缩水。因此服务会把每条统计行按 message id upsert 进 `data/archive.db`（只增不删），出数时合并「归档 ∪ 当前库」。归档表**只存统计口径字段**（token 计数 / 模型 / Provider / 耗时与派生速度，以及会话标题与目录），**不存任何消息正文**。
+**归档库**：客户端删除会话时 `mimocode.db` 里的行会一并消失，实时统计会跟着缩水。因此服务会把每条统计行按 message id upsert 进 `data/archive.db`（只增不删），出数时合并「归档 ∪ 当前库」。归档表**只存统计口径字段**（token 计数 / 模型 / Provider / 耗时与派生速度 ttft / 首字 / gen_ms / speed / thru，以及会话标题与目录），**不存任何消息正文**。
 
 源库扫描按 `time_updated` 水位线增量进行，只读上次之后新增或被改写的行（水位线存在 `data/archive.db` 的 `sync_state` 表里）；水位线与归档写入同一事务推进，同步中途失败就从旧进度重扫，不会漏行。首扫自动全量建仓。
 
@@ -109,7 +114,7 @@ Windows 可双击 `启动统计服务.bat`（后台启动、无黑窗）；结�
 - **命中率** = `cache.read / (cache.read + cache.write + input)`
 - **Provider**：取消息 `providerID`（如 `mimo-desktop`、`xiaomi-token-plan-cn`），按数据源原样展示，不自动合并
 - **请求时长** = `time.completed - time.created`（毫秒）；KPI 展示 p50，明细含 p90 / 最长 / 均值。进行中或缺时间戳的请求不计入
-- **首 token** = 发起本轮调用（`time.created`）到模型首个生成分片（`reasoning` / `text`）的间隔（毫秒）；含排队与预填充，thinking 计为首 token，**不含**工具执行。`tool` 分片是工具开始执行、不是模型出字，不参与计算
+- **首 token** = 发起本轮调用（`time.created`）到模型首个生成分片（`reasoning` / `text`）的间隔（毫秒）；含排队与预填充，thinking 计为首 token，**不含**工具执行。`tool` 分片是工具开始执行、不是模型出字，不参与计算。synthetic 分片一律跳过；计算值大于请求总时长时视为不可用（不计入分位数）
 - **首字（正文）** = 到首个非 synthetic `text` 分片的间隔；体感指标，表示用户看见正文的速度。无正文的轮次（只 reasoning + tool）不计入
 - **生成速度** = `(output+reasoning) ÷ 分片流式时长`（reasoning/text 分片 `updated-created` 之和）；剔除时间戳失真样本
 - **吞吐** = `(output+reasoning) ÷ 全程耗时`，含排队、预填充与工具执行，偏保守
@@ -166,6 +171,7 @@ Windows 可双击 `启动统计服务.bat`（后台启动、无黑窗）；结�
 ├── index.html          # 看板入口
 ├── css/style.css
 ├── js/app.js
+├── assets/dashboard.png
 ├── 启动统计服务.bat     # Windows 后台启动（无黑窗，日志写 server.log / server.err.log）
 ├── 停止统计服务.bat     # Windows 停止后台服务
 ├── 安装开机自启.bat     # 注册计划任务「MiMo Token Statistics」（登录自启）
@@ -174,9 +180,21 @@ Windows 可双击 `启动统计服务.bat`（后台启动、无黑窗）；结�
 ├── 自启-启动服务.vbs    # 计划任务专用无窗口启动器（延迟 15 秒 + 静默模式）
 ├── data/               # 运行期生成：archive.db 归档库（不入库）
 ├── settings.json       # 运行期生成：模型单价等设置（不入库）
+├── RELEASE_NOTES_v*.md # 历史版本说明
 ├── LICENSE
 └── README.md
 ```
+
+## 与上游的差异（摘要）
+
+相对 [b0bcx/mimo-token-statistics](https://github.com/b0bcx/mimo-token-statistics) 的主要改动（本仓库已全部落地，文档以本仓库为准）：
+
+- **统计引擎**：`time_updated` 水位线增量扫描；「归档 ∪ 当前库」合并，删会话不缩水；闲时释放内存缓存
+- **指标口径**：首 token（`created → reasoning/text`，排除 tool 执行分片）、首字（正文）、生成速度 / 吞吐、工具调用占比
+- **费用估算**：按模型 ID 配置单价，KPI 与明细折算预估费用
+- **筛选与导出**：全局 Provider / 模型筛选；CSV 含 provider / duration_ms / finish
+- **访问控制**：默认仅 `127.0.0.1`、登录默认关闭、防暴力破解；静态目录穿越与 CSV 公式注入等安全加固
+- **Windows 集成**：后台启动 / 停止脚本、计划任务开机自启（无窗口）
 
 ## 安全与隐私
 
@@ -204,3 +222,5 @@ Windows 可双击 `启动统计服务.bat`（后台启动、无黑窗）；结�
 ## License
 
 [MIT](./LICENSE)
+
+基于 [b0bcx/mimo-token-statistics](https://github.com/b0bcx/mimo-token-statistics)（MIT）衍生；本仓库改动同样以 MIT 发布。
