@@ -474,15 +474,14 @@
       </div>
       <button class="btn icon" id="settings-close" aria-label="关闭">×</button>
     </div>
+    <nav class="settings-nav" id="settings-nav" aria-label="设置分区">
+      <button type="button" class="settings-nav-btn active" data-target="set-card-account">账号</button>
+      <button type="button" class="settings-nav-btn" data-target="set-card-appearance">外观</button>
+      <button type="button" class="settings-nav-btn" data-target="set-card-prefs">偏好</button>
+      <button type="button" class="settings-nav-btn" data-target="set-card-cost">成本</button>
+      <button type="button" class="settings-nav-btn" data-target="set-card-info">说明</button>
+    </nav>
     <div class="modal-body settings-body">
-      <nav class="settings-nav" id="settings-nav" aria-label="设置分区">
-        <button type="button" class="settings-nav-btn active" data-target="set-card-account">账号</button>
-        <button type="button" class="settings-nav-btn" data-target="set-card-appearance">外观</button>
-        <button type="button" class="settings-nav-btn" data-target="set-card-prefs">偏好</button>
-        <button type="button" class="settings-nav-btn" data-target="set-card-cost">成本</button>
-        <button type="button" class="settings-nav-btn" data-target="set-card-info">说明</button>
-      </nav>
-
       <!-- 会话状态条 -->
       <div class="set-card set-session-bar" id="set-card-account">
         <div class="set-session-info">

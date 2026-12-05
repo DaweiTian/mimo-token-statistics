@@ -645,14 +645,12 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
 
 /* ── Settings 导航与外观设置 ─────────────────────────────── */
 .settings-nav {
-  position: sticky;
-  top: 0;
-  z-index: 5;
   display: flex;
   gap: 4px;
-  padding: 2px 0 10px;
-  margin: -2px 0 2px;
-  background: linear-gradient(var(--bg-elevated) 70%, transparent);
+  flex-shrink: 0;
+  padding: 10px 14px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
   overflow-x: auto;
   scrollbar-width: none;
 }

@@ -2690,20 +2690,23 @@
       $$("#settings-nav .settings-nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
       const target = document.getElementById(btn.dataset.target);
       if (target) {
-        const navH = $("#settings-nav")?.offsetHeight || 0;
-        const top = target.offsetTop - navH - 8;
+        const top =
+          target.getBoundingClientRect().top -
+          settingsBody.getBoundingClientRect().top +
+          settingsBody.scrollTop -
+          8;
         settingsBody.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
       }
     });
     settingsBody?.addEventListener(
       "scroll",
       debounce(() => {
-        const navH = $("#settings-nav")?.offsetHeight || 0;
+        const bodyTop = settingsBody.getBoundingClientRect().top;
         let current = null;
         $$("#settings-nav .settings-nav-btn").forEach((btn) => {
           const el = document.getElementById(btn.dataset.target);
           if (!el || el.hidden) return;
-          if (el.offsetTop - navH - 20 <= settingsBody.scrollTop) current = btn;
+          if (el.getBoundingClientRect().top - bodyTop <= 24) current = btn;
         });
         if (current) {
           $$("#settings-nav .settings-nav-btn").forEach((b) => b.classList.toggle("active", b === current));
