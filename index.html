@@ -11,6 +11,7 @@
       var t = localStorage.getItem("mimo-ts-theme");
       if (!t) t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
       document.documentElement.setAttribute("data-theme", t);
+      document.documentElement.setAttribute("data-accent", localStorage.getItem("mimo-ts-accent") || "lava");
       document.querySelector('meta[name="theme-color"]')?.setAttribute(
         "content",
         t === "light" ? "#f3f5f8" : "#0b1017"
@@ -326,6 +327,49 @@
         </article>
       </section>
 
+      <!-- Provider / Models 占比 -->
+      <section class="share-grid" id="share-grid" aria-label="用量占比">
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Provider 占比</h2>
+              <p class="panel-sub" id="provider-pie-sub">近 7 天</p>
+            </div>
+            <div class="chip" id="provider-pie-chip">—</div>
+          </div>
+          <div class="donut-wrap" id="provider-donut-wrap">
+            <div class="donut-box">
+              <svg id="provider-donut" viewBox="0 0 120 120" role="img" aria-label="Provider 用量占比饼图"></svg>
+              <div class="donut-center">
+                <div class="donut-center-label">Token</div>
+                <div class="donut-center-value" id="provider-donut-total">—</div>
+              </div>
+            </div>
+            <div class="donut-legend" id="provider-donut-legend"></div>
+          </div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">模型占比</h2>
+              <p class="panel-sub" id="model-pie-sub">近 7 天</p>
+            </div>
+            <div class="chip" id="model-pie-chip">—</div>
+          </div>
+          <div class="donut-wrap" id="model-donut-wrap">
+            <div class="donut-box">
+              <svg id="model-donut" viewBox="0 0 120 120" role="img" aria-label="模型用量占比饼图"></svg>
+              <div class="donut-center">
+                <div class="donut-center-label">Token</div>
+                <div class="donut-center-value" id="model-donut-total">—</div>
+              </div>
+            </div>
+            <div class="donut-legend" id="model-donut-legend"></div>
+          </div>
+        </article>
+      </section>
+
       <!-- Sessions -->
       <section class="panel">
         <div class="panel-head">
@@ -431,8 +475,16 @@
       <button class="btn icon" id="settings-close" aria-label="关闭">×</button>
     </div>
     <div class="modal-body settings-body">
+      <nav class="settings-nav" id="settings-nav" aria-label="设置分区">
+        <button type="button" class="settings-nav-btn active" data-target="set-card-account">账号</button>
+        <button type="button" class="settings-nav-btn" data-target="set-card-appearance">外观</button>
+        <button type="button" class="settings-nav-btn" data-target="set-card-prefs">偏好</button>
+        <button type="button" class="settings-nav-btn" data-target="set-card-cost">成本</button>
+        <button type="button" class="settings-nav-btn" data-target="set-card-info">说明</button>
+      </nav>
+
       <!-- 会话状态条 -->
-      <div class="set-card set-session-bar">
+      <div class="set-card set-session-bar" id="set-card-account">
         <div class="set-session-info">
           <div class="set-session-dot" aria-hidden="true"></div>
           <div>
@@ -446,11 +498,40 @@
         </div>
       </div>
 
+      <!-- 外观 -->
+      <div class="set-card focus-hint" id="set-card-appearance">
+        <div class="set-card-head">
+          <h3 class="set-card-title">外观</h3>
+          <p class="set-card-sub">明暗模式与主题色 · 即时生效并本地记住</p>
+        </div>
+        <div class="set-prefs">
+          <div class="set-pref-row">
+            <div class="set-pref-text">
+              <div class="set-pref-title">明暗模式</div>
+              <div class="set-pref-sub">跟随系统，或固定浅色 / 深色</div>
+            </div>
+            <div class="seg-control" id="theme-mode-seg" role="group" aria-label="明暗模式">
+              <button type="button" class="seg-btn" data-mode="system">系统</button>
+              <button type="button" class="seg-btn" data-mode="light">浅色</button>
+              <button type="button" class="seg-btn" data-mode="dark">深色</button>
+            </div>
+          </div>
+          <div class="set-pref-row" style="align-items:flex-start">
+            <div class="set-pref-text">
+              <div class="set-pref-title">主题色</div>
+              <div class="set-pref-sub">取自小米汽车车色灵感，可自由切换</div>
+            </div>
+            <div class="accent-swatches" id="accent-swatches" role="radiogroup" aria-label="主题色"></div>
+          </div>
+          <div class="accent-name" id="accent-name">熔岩橙</div>
+        </div>
+      </div>
+
       <!-- 功能偏好 -->
-      <div class="set-card">
+      <div class="set-card focus-hint" id="set-card-prefs">
         <div class="set-card-head">
           <h3 class="set-card-title">功能偏好</h3>
-          <p class="set-card-sub">刷新、交互与主题</p>
+          <p class="set-card-sub">刷新与交互</p>
         </div>
         <div class="set-prefs">
           <div class="set-pref-row">
@@ -477,22 +558,11 @@
               <span class="switch-ui" aria-hidden="true"></span>
             </label>
           </div>
-
-          <div class="set-pref-row">
-            <div class="set-pref-text">
-              <div class="set-pref-title">跟随系统主题</div>
-              <div class="set-pref-sub">深色/浅色跟随系统；关闭后可用顶栏按钮手动切换</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="set-follow-system" checked />
-              <span class="switch-ui" aria-hidden="true"></span>
-            </label>
-          </div>
         </div>
       </div>
 
       <!-- 成本估算：API 单价折算 -->
-      <div class="set-card">
+      <div class="set-card focus-hint" id="set-card-cost">
         <div class="set-card-head">
           <h3 class="set-card-title">成本估算</h3>
           <p class="set-card-sub">元/百万 tokens · 按模型 ID 单独定价，未配置的模型用默认单价，改动即时生效</p>
@@ -549,7 +619,7 @@
       </div>
 
       <!-- 数据说明 -->
-      <div class="set-card set-card-muted">
+      <div class="set-card set-card-muted" id="set-card-info">
         <div class="set-card-head">
           <h3 class="set-card-title">数据说明</h3>
           <p class="set-card-sub">统计口径与来源</p>
@@ -570,6 +640,11 @@
   </div>
 
   <div class="hover-card" id="hover-card" hidden></div>
+
+  <button type="button" class="scroll-top" id="btn-scroll-top" aria-label="回到顶部" hidden>
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+  </button>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
   <div class="chart-tooltip" id="chart-tooltip" hidden></div>
 
   <script src="/js/app.js"></script>

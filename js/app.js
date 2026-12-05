@@ -9,6 +9,32 @@
     return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   }
 
+  const ACCENTS = [
+    { id: "lava", name: "熔岩橙", dark: "#ff6a00", light: "#e85d00", metaDark: "#0b1017", metaLight: "#f3f5f8" },
+    { id: "gulf", name: "海湾蓝", dark: "#00b4c5", light: "#0e9aa7" },
+    { id: "olive", name: "橄榄绿", dark: "#7cb518", light: "#5f8f12" },
+    { id: "glow", name: "霞光紫", dark: "#9b7dff", light: "#7c5cfc" },
+    { id: "frost", name: "寒霜青", dark: "#2dd4bf", light: "#0d9488" },
+    { id: "crimson", name: "璀璨红", dark: "#fb7185", light: "#e11d48" },
+    { id: "slate", name: "雅灰", dark: "#8aa4c0", light: "#5b7c99" },
+    { id: "night", name: "曜夜蓝", dark: "#5b9dff", light: "#2f6fed" },
+  ];
+
+  const CHART_PALETTE = [
+    "#5b8def",
+    "#3dc9c9",
+    "#a78bfa",
+    "#4f9e6e",
+    "#f0b429",
+    "#f87171",
+    "#7a8798",
+    "#60a5fa",
+    "#34d399",
+    "#e879f9",
+    "#fbbf24",
+    "#2dd4bf",
+  ];
+
   function readStoredDays() {
     const raw = sessionStorage.getItem("mimo-ts-days") || "";
     return raw ? raw.split(",").filter(Boolean) : [];
@@ -109,6 +135,7 @@
     modelSort: localStorage.getItem("mimo-ts-model-sort") || "tokens",
     projectSort: localStorage.getItem("mimo-ts-project-sort") || "tokens",
     theme: readFollowSystem() ? systemTheme() : (localStorage.getItem("mimo-ts-theme") || systemTheme()),
+    accent: localStorage.getItem("mimo-ts-accent") || "lava",
     selectedDayDates: readStoredDays(),
     selectedHours: readStoredHours(),
     heatmapWeeks: [],
@@ -161,7 +188,7 @@
   }
 
   // softer palette, closer to rank bars / not neon
-  const MODEL_COLORS = ["#ff6a00", "#5b8def", "#3a9e9e", "#8b6fc7", "#4f9e6e", "#7a8798"];
+  const MODEL_COLORS = CHART_PALETTE;
 
   function animateHourly(fn) {
     const el = $("#hourly-chart");
@@ -228,12 +255,55 @@
   }
 
   // ── theme ─────────────────────────────────────────────────
+  function accentMeta() {
+    const a = ACCENTS.find((x) => x.id === state.accent) || ACCENTS[0];
+    return state.theme === "light" ? a.metaLight || "#f3f5f8" : a.metaDark || "#0b1017";
+  }
+
   function applyTheme() {
     document.documentElement.setAttribute("data-theme", state.theme);
-    document.querySelector('meta[name="theme-color"]')?.setAttribute(
-      "content",
-      state.theme === "light" ? "#f3f5f8" : "#0b1017"
-    );
+    document.documentElement.setAttribute("data-accent", state.accent);
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", accentMeta());
+  }
+
+  function setAccent(id) {
+    const found = ACCENTS.find((x) => x.id === id);
+    if (!found) return;
+    state.accent = found.id;
+    localStorage.setItem("mimo-ts-accent", found.id);
+    applyTheme();
+    const name = $("#accent-name");
+    if (name) name.textContent = found.name;
+    $$("#accent-swatches .accent-swatch").forEach((el) => {
+      const on = el.dataset.accent === found.id;
+      el.classList.toggle("active", on);
+      el.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    // 首色跟随主题色，重绘饼图
+    if (state.data) renderSharePies(state.data);
+  }
+
+  function refreshThemeModeSeg() {
+    $$("#theme-mode-seg .seg-btn").forEach((btn) => {
+      let active = false;
+      if (btn.dataset.mode === "system") active = state.followSystem;
+      else active = !state.followSystem && state.theme === btn.dataset.mode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  function setThemeMode(mode) {
+    if (mode === "system") {
+      setFollowSystem(true);
+    } else {
+      setFollowSystem(false);
+      state.theme = mode;
+      localStorage.setItem("mimo-ts-theme", mode);
+      applyTheme();
+    }
+    refreshThemeModeSeg();
+    syncSettingsControls();
   }
 
   function toggleTheme() {
@@ -246,6 +316,7 @@
     state.theme = state.theme === "light" ? "dark" : "light";
     localStorage.setItem("mimo-ts-theme", state.theme);
     applyTheme();
+    refreshThemeModeSeg();
   }
 
   // 主题跟随系统变化
@@ -254,6 +325,7 @@
       if (!state.followSystem) return;
       state.theme = e.matches ? "dark" : "light";
       applyTheme();
+      refreshThemeModeSeg();
     });
   } catch (_) {}
 
@@ -552,6 +624,22 @@
     if (card) card.hidden = true;
   }
 
+  let toastTimer = 0;
+  function showToast(msg, ms = 1600) {
+    const el = $("#toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = false;
+    requestAnimationFrame(() => el.classList.add("show"));
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.classList.remove("show");
+      setTimeout(() => {
+        el.hidden = true;
+      }, 200);
+    }, ms);
+  }
+
   // ── render root ───────────────────────────────────────────
   function renderAll(data) {
     populateFilters(data);
@@ -559,6 +647,7 @@
     renderDailyChart(data);
     renderComposition(data);
     renderWeekdayHour(data);
+    renderSharePies(data);
     // 已选中日历时，时段活跃 / 排行由选中日期驱动，避免自动刷新时闪回区间汇总
     if (!state.selectedDayDates.length) {
       animateHourly(() => renderHourly(data));
@@ -910,6 +999,7 @@
     renderModels(data.by_model || []);
     renderProjects(data.by_project || []);
     renderProviders(data.by_provider || []);
+    renderSharePies(data);
     populateModelFilter(data);
     state.sessions = data.by_session || [];
     renderSessions();
@@ -928,6 +1018,12 @@
     renderModels(d.by_model || []);
     renderProjects(d.by_project || []);
     renderProviders(d.by_provider || []);
+    renderSharePies({
+      by_model: d.by_model || [],
+      by_provider: d.by_provider || [],
+      range_label: label,
+      totals: { tokens: (d.by_model || []).reduce((a, x) => a + (x.tokens || 0), 0) },
+    });
     populateModelFilter({ by_model: d.by_model || [], by_project: d.by_project || [] });
     state.sessions = d.by_session || [];
     renderSessions();
@@ -1778,6 +1874,131 @@
     if (sub) sub.textContent = data.range_label ? `${data.range_label} · 输入 / 输出 / 推理 / 缓存` : "输入 / 输出 / 推理 / 缓存";
   }
 
+  // ── Provider / Models 占比饼图 ────────────────────────────
+  function cssVar(name, fallback) {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return v || fallback;
+  }
+
+  function chartColor(i) {
+    if (i === 0) return cssVar("--accent", CHART_PALETTE[0]);
+    return CHART_PALETTE[i % CHART_PALETTE.length];
+  }
+
+  function renderDonut(svgId, legendId, totalId, chipId, subId, items, rangeLabel, totalTokens) {
+    const svg = $(svgId);
+    const legend = $(legendId);
+    const totalEl = $(totalId);
+    const chip = $(chipId);
+    const sub = $(subId);
+    if (!svg || !legend) return;
+
+    const list = (items || [])
+      .map((it) => ({
+        name: it.label,
+        value: it.value || 0,
+      }))
+      .filter((x) => x.value > 0)
+      .sort((a, b) => b.value - a.value);
+
+    const sum = list.reduce((a, x) => a + x.value, 0) || totalTokens || 0;
+    if (totalEl) totalEl.textContent = sum ? formatTok(sum) : "—";
+    if (chip) chip.textContent = list.length ? `${list.length} 个` : "—";
+    if (sub) sub.textContent = rangeLabel || "";
+
+    if (!list.length) {
+      svg.innerHTML = "";
+      legend.innerHTML = `<div class="donut-empty">暂无数据</div>`;
+      return;
+    }
+
+    // 保留前 7 项，其余合并为「其他」
+    const TOP = 7;
+    let shown = list.slice(0, TOP);
+    if (list.length > TOP) {
+      const rest = list.slice(TOP).reduce((a, x) => a + x.value, 0);
+      if (rest > 0) shown = shown.concat([{ name: "其他", value: rest, isOther: true }]);
+    }
+
+    const total = shown.reduce((a, x) => a + x.value, 0) || 1;
+    const R = 42;
+    const C = 2 * Math.PI * R;
+    const otherColor = cssVar("--text-3", "#6d7f94");
+    let offset = 0;
+    const arcs = shown.map((seg, i) => {
+      const pct = seg.value / total;
+      const len = Math.max(pct * C, pct > 0 ? 1.2 : 0);
+      const color = seg.isOther ? otherColor : chartColor(i);
+      const el = `<circle class="donut-arc" data-i="${i}" cx="60" cy="60" r="${R}" fill="none" stroke="${color}" stroke-width="14" stroke-dasharray="${len} ${C - len}" stroke-dashoffset="${-offset}" transform="rotate(-90 60 60)" stroke-linecap="butt"><title>${escapeHtml(seg.name)} ${escapeHtml(formatTok(seg.value))} · ${Math.round(pct * 1000) / 10}%</title></circle>`;
+      offset += len;
+      return el;
+    });
+
+    // 底圈
+    svg.innerHTML =
+      `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${cssVar("--surface-2", "#182230")}" stroke-width="14"></circle>` + arcs.join("");
+
+    legend.innerHTML = shown
+      .map((seg, i) => {
+        const pct = Math.round((seg.value / total) * 1000) / 10;
+        const color = seg.isOther ? otherColor : chartColor(i);
+        return `
+      <div class="donut-legend-item" data-i="${i}" title="${escapeHtml(seg.name)} ${escapeHtml(formatTok(seg.value))}">
+        <i class="sw" style="background:${color}"></i>
+        <span class="nm">${escapeHtml(seg.name)}</span>
+        <span class="vl">${escapeHtml(formatTok(seg.value))}</span>
+        <span class="pc">${pct}%</span>
+      </div>`;
+      })
+      .join("");
+
+    const wrap = svg.closest(".donut-wrap");
+    if (!wrap || wrap.dataset.bound === "1") return;
+    wrap.dataset.bound = "1";
+    const setHot = (idx) => {
+      const arcs = wrap.querySelectorAll(".donut-arc");
+      const rows = wrap.querySelectorAll(".donut-legend-item");
+      if (idx == null) {
+        wrap.classList.remove("is-dimming");
+        arcs.forEach((a) => a.classList.remove("is-hot"));
+        rows.forEach((r) => r.classList.remove("active"));
+        return;
+      }
+      wrap.classList.add("is-dimming");
+      arcs.forEach((a) => a.classList.toggle("is-hot", a.dataset.i === String(idx)));
+      rows.forEach((r) => r.classList.toggle("active", r.dataset.i === String(idx)));
+    };
+    wrap.addEventListener("mouseover", (e) => {
+      const row = e.target.closest("[data-i]");
+      if (row) setHot(row.dataset.i);
+    });
+    wrap.addEventListener("mouseleave", () => setHot(null));
+  }
+
+  function renderSharePies(data) {
+    const rangeLabel = data.range_label || "";
+    renderDonut(
+      "#provider-donut",
+      "#provider-donut-legend",
+      "#provider-donut-total",
+      "#provider-pie-chip",
+      "#provider-pie-sub",
+      (data.by_provider || []).map((p) => ({ label: p.provider, value: p.tokens })),
+      rangeLabel,
+      data.totals?.tokens
+    );
+    renderDonut(
+      "#model-donut",
+      "#model-donut-legend",
+      "#model-donut-total",
+      "#model-pie-chip",
+      "#model-pie-sub",
+      (data.by_model || []).map((m) => ({ label: m.model, value: m.tokens })),
+      rangeLabel,
+      data.totals?.tokens
+    );
+  }
+
   // ── weekday × hour heatmap ────────────────────────────────
   function renderWeekdayHour(data) {
     const el = $("#wd-hour-grid");
@@ -2265,8 +2486,15 @@
     if (refresh) refresh.value = String(state.refreshSec);
     const shift = $("#set-shift-multi");
     if (shift) shift.checked = state.shiftMulti;
-    const follow = $("#set-follow-system");
-    if (follow) follow.checked = state.followSystem;
+    refreshThemeModeSeg();
+    const accentName = $("#accent-name");
+    const cur = ACCENTS.find((x) => x.id === state.accent) || ACCENTS[0];
+    if (accentName) accentName.textContent = cur.name;
+    $$("#accent-swatches .accent-swatch").forEach((el) => {
+      const on = el.dataset.accent === state.accent;
+      el.classList.toggle("active", on);
+      el.setAttribute("aria-checked", on ? "true" : "false");
+    });
     const pin = $("#price-default-in");
     if (pin) pin.value = String(state.costPrices.default.in);
     const pout = $("#price-default-out");
@@ -2386,6 +2614,7 @@
       if (card) card.hidden = true;
       syncSettingsControls();
       syncSessionBar();
+      $("#settings-close")?.focus();
     };
     const closeSettings = () => {
       if (!settingsModal || !settingsBackdrop) return;
@@ -2398,15 +2627,89 @@
     $("#settings-close")?.addEventListener("click", closeSettings);
     settingsBackdrop?.addEventListener("click", closeSettings);
 
+    // 回到顶部
+    const scrollTopBtn = $("#btn-scroll-top");
+    const onScroll = () => {
+      if (!scrollTopBtn) return;
+      const show = window.scrollY > 420;
+      scrollTopBtn.hidden = false;
+      scrollTopBtn.classList.toggle("show", show);
+    };
+    window.addEventListener("scroll", debounce(onScroll, 80), { passive: true });
+    onScroll();
+    scrollTopBtn?.addEventListener("click", () => {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+
+    // KPI 点击复制数值
+    $("#kpi-grid")?.addEventListener("click", async (e) => {
+      const val = e.target.closest(".kpi-value");
+      if (!val) return;
+      const text = (val.textContent || "").trim();
+      if (!text || text === "—") return;
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(`已复制 ${text}`);
+      } catch (_) {
+        showToast("复制失败");
+      }
+    });
+
     $("#set-refresh")?.addEventListener("change", (e) => {
       setRefreshInterval(e.target.value);
     });
     $("#set-shift-multi")?.addEventListener("change", (e) => {
       setShiftMulti(e.target.checked);
     });
-    $("#set-follow-system")?.addEventListener("change", (e) => {
-      setFollowSystem(e.target.checked);
+
+    // 明暗模式分段
+    $("#theme-mode-seg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      setThemeMode(btn.dataset.mode);
     });
+
+    // 主题色 swatches
+    const swatchWrap = $("#accent-swatches");
+    if (swatchWrap) {
+      swatchWrap.innerHTML = ACCENTS.map(
+        (a) =>
+          `<button type="button" class="accent-swatch" role="radio" data-accent="${a.id}" aria-label="${a.name}" title="${a.name}" style="--sw:${a.dark}"></button>`
+      ).join("");
+      swatchWrap.addEventListener("click", (e) => {
+        const btn = e.target.closest(".accent-swatch");
+        if (btn) setAccent(btn.dataset.accent);
+      });
+    }
+
+    // 设置分区导航
+    const settingsBody = $(".settings-body");
+    $("#settings-nav")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".settings-nav-btn");
+      if (!btn || !settingsBody) return;
+      $$("#settings-nav .settings-nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      const target = document.getElementById(btn.dataset.target);
+      if (target) {
+        const navH = $("#settings-nav")?.offsetHeight || 0;
+        const top = target.offsetTop - navH - 8;
+        settingsBody.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+      }
+    });
+    settingsBody?.addEventListener(
+      "scroll",
+      debounce(() => {
+        const navH = $("#settings-nav")?.offsetHeight || 0;
+        let current = null;
+        $$("#settings-nav .settings-nav-btn").forEach((btn) => {
+          const el = document.getElementById(btn.dataset.target);
+          if (!el || el.hidden) return;
+          if (el.offsetTop - navH - 20 <= settingsBody.scrollTop) current = btn;
+        });
+        if (current) {
+          $$("#settings-nav .settings-nav-btn").forEach((b) => b.classList.toggle("active", b === current));
+        }
+      }, 80)
+    );
     const saveCostPrices = () => {
       const num = (el, d) => {
         const n = Number(el && el.value);
