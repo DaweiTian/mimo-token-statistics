@@ -474,6 +474,12 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
   color: var(--text-2);
   font-weight: 600;
 }
+/* 自定义数字步进器：替换原生上下箭头 */
+.price-num {
+  position: relative;
+  min-width: 0;
+  width: 100%;
+}
 .price-row input {
   height: 34px;
   min-width: 0;
@@ -487,11 +493,82 @@ html[data-theme="dark"] #btn-theme .ic-moon { display: none; }
   font-variant-numeric: tabular-nums;
   outline: none;
   transition: border-color .15s, box-shadow .15s, background .15s;
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+.price-num input {
+  padding: 0 26px 0 8px;
+}
+.price-row input::-webkit-outer-spin-button,
+.price-row input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  appearance: none;
+  margin: 0;
 }
 .price-row input:focus {
   border-color: var(--accent);
   background: var(--surface);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.price-spin {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  bottom: 3px;
+  width: 20px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--surface-3);
+  border: 1px solid var(--border-subtle);
+  opacity: 0.85;
+  transition: opacity .15s, border-color .15s, background .15s;
+}
+.price-num:hover .price-spin,
+.price-num:focus-within .price-spin {
+  opacity: 1;
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+  background: var(--surface-2);
+}
+.spin-btn {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  transition: color .12s, background .12s;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.spin-btn + .spin-btn {
+  border-top: 1px solid var(--border-subtle);
+}
+.spin-btn:hover {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.spin-btn:active {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent-2);
+}
+.spin-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.spin-btn svg {
+  width: 10px;
+  height: 10px;
+  display: block;
+  pointer-events: none;
+}
+/* 数字输入为空/无效时的淡淡提示（保持安静，不抢视觉） */
+.price-row input:invalid {
+  border-color: color-mix(in srgb, var(--red, #dc2626) 45%, var(--border));
 }
 .price-actions { margin-top: 4px; }
 .settings-actions {

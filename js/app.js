@@ -2504,6 +2504,22 @@
     renderPriceRows();
   }
 
+  function priceNumHtml(cls, value, label, extra = "") {
+    const v = value == null || value === "" ? "" : ` value="${escapeHtml(String(value))}"`;
+    return `
+      <div class="price-num">
+        <input class="${cls}" type="number" min="0" step="0.001"${v} ${extra} aria-label="${escapeHtml(label)}" />
+        <span class="price-spin">
+          <button type="button" class="spin-btn" data-spin="up" tabindex="-1" aria-label="增加${escapeHtml(label)}">
+            <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7.5L6 4l3.5 3.5"/></svg>
+          </button>
+          <button type="button" class="spin-btn" data-spin="down" tabindex="-1" aria-label="减少${escapeHtml(label)}">
+            <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
+          </button>
+        </span>
+      </div>`;
+  }
+
   function renderPriceRows() {
     const wrap = $("#price-model-rows");
     if (!wrap) return;
@@ -2518,9 +2534,9 @@
         ([id, p]) => `
         <div class="price-row">
           <input class="price-model-id" list="model-id-list" value="${escapeHtml(id)}" placeholder="模型 ID" />
-          <input class="price-in" type="number" min="0" step="0.001" value="${p.in}" />
-          <input class="price-out" type="number" min="0" step="0.001" value="${p.out}" />
-          <input class="price-cache" type="number" min="0" step="0.001" value="${p.cache}" />
+          ${priceNumHtml("price-in", p.in, "输入单价")}
+          ${priceNumHtml("price-out", p.out, "输出单价")}
+          ${priceNumHtml("price-cache", p.cache, "缓存命中单价")}
           <button type="button" class="btn icon price-remove" aria-label="删除该模型单价">×</button>
         </div>`
       )
@@ -2761,12 +2777,24 @@
       div.className = "price-row";
       div.innerHTML = `
         <input class="price-model-id" list="model-id-list" placeholder="模型 ID" />
-        <input class="price-in" type="number" min="0" step="0.001" value="${def.in}" />
-        <input class="price-out" type="number" min="0" step="0.001" value="${def.out}" />
-        <input class="price-cache" type="number" min="0" step="0.001" value="${def.cache}" />
+        ${priceNumHtml("price-in", def.in, "输入单价")}
+        ${priceNumHtml("price-out", def.out, "输出单价")}
+        ${priceNumHtml("price-cache", def.cache, "缓存命中单价")}
         <button type="button" class="btn icon price-remove" aria-label="删除该模型单价">×</button>`;
       wrap.appendChild(div);
       div.querySelector(".price-model-id")?.focus();
+    });
+
+    // 自定义数字步进
+    $("#set-card-cost")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".spin-btn");
+      if (!btn) return;
+      e.preventDefault();
+      const input = btn.closest(".price-num")?.querySelector("input");
+      if (!input) return;
+      if (btn.dataset.spin === "up") input.stepUp();
+      else input.stepDown();
+      input.dispatchEvent(new Event("change", { bubbles: true }));
     });
     syncSettingsControls();
     setRefreshInterval(state.refreshSec); // 同步页脚/标题文案

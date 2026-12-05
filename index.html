@@ -573,9 +573,39 @@
           </div>
           <div class="price-row">
             <span class="price-name">默认单价</span>
-            <input class="price-in" type="number" id="price-default-in" min="0" step="0.001" placeholder="3" />
-            <input class="price-out" type="number" id="price-default-out" min="0" step="0.001" placeholder="6" />
-            <input class="price-cache" type="number" id="price-default-cache" min="0" step="0.001" placeholder="0.025" />
+            <div class="price-num">
+              <input class="price-in" type="number" id="price-default-in" min="0" step="0.001" placeholder="3" />
+              <span class="price-spin">
+                <button type="button" class="spin-btn" data-spin="up" tabindex="-1" aria-label="增加输入单价">
+                  <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7.5L6 4l3.5 3.5"/></svg>
+                </button>
+                <button type="button" class="spin-btn" data-spin="down" tabindex="-1" aria-label="减少输入单价">
+                  <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
+                </button>
+              </span>
+            </div>
+            <div class="price-num">
+              <input class="price-out" type="number" id="price-default-out" min="0" step="0.001" placeholder="6" />
+              <span class="price-spin">
+                <button type="button" class="spin-btn" data-spin="up" tabindex="-1" aria-label="增加输出单价">
+                  <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7.5L6 4l3.5 3.5"/></svg>
+                </button>
+                <button type="button" class="spin-btn" data-spin="down" tabindex="-1" aria-label="减少输出单价">
+                  <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
+                </button>
+              </span>
+            </div>
+            <div class="price-num">
+              <input class="price-cache" type="number" id="price-default-cache" min="0" step="0.001" placeholder="0.025" />
+              <span class="price-spin">
+                <button type="button" class="spin-btn" data-spin="up" tabindex="-1" aria-label="增加缓存命中单价">
+                  <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7.5L6 4l3.5 3.5"/></svg>
+                </button>
+                <button type="button" class="spin-btn" data-spin="down" tabindex="-1" aria-label="减少缓存命中单价">
+                  <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg>
+                </button>
+              </span>
+            </div>
             <span></span>
           </div>
           <div id="price-model-rows"></div>
